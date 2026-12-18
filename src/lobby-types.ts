@@ -178,6 +178,71 @@ export interface PeerMeshLike {
   broadcast(channel: MeshChannelName, data: unknown): void;
 }
 
+export interface ChatMessageEntry {
+  id: string;
+  userId: number;
+  alias: string;
+  text: string;
+  ts: number;
+}
+
+export interface SharedStateListNode<T> {
+  get(): T[];
+  push(item: T): Promise<void>;
+  on(listener: (node: SharedStateListNode<T>) => void): () => void;
+}
+
+export interface RoomSharedStateLike {
+  readonly ready: Promise<void>;
+  readonly messages: SharedStateListNode<ChatMessageEntry>;
+  readonly ordered: {
+    readonly messages: SharedStateListNode<ChatMessageEntry>;
+  };
+  setDefaults(defaults: Record<string, unknown>): void;
+}
+
+export interface VideoChatLike {
+  readonly facingMode: 'user' | 'environment';
+  isSharing(kind: 'camera' | 'screen'): boolean;
+  getStreams(): Array<{
+    key: string;
+    ownerClientId: string;
+    userId?: number;
+    username?: string;
+    alias?: string;
+    isLocal: boolean;
+    kind: 'camera' | 'screen';
+    streamId: string;
+    stream: unknown;
+    hasAudio: boolean;
+  }>;
+  startCamera(
+    options?: { facingMode?: 'user' | 'environment' } | 'user' | 'environment'
+  ): Promise<void>;
+  flipCamera(): Promise<void>;
+  startScreenShare(
+    options?: { audio?: boolean } | boolean
+  ): Promise<void>;
+  stopShare(kind: 'camera' | 'screen'): void;
+  on(
+    event: 'streams',
+    listener: (
+      streams: Array<{
+        key: string;
+        ownerClientId: string;
+        userId?: number;
+        username?: string;
+        alias?: string;
+        isLocal: boolean;
+        kind: 'camera' | 'screen';
+        streamId: string;
+        stream: unknown;
+        hasAudio: boolean;
+      }>
+    ) => void
+  ): () => void;
+}
+
 export interface LobbyRoomLike {
   readonly room: RoomSummary;
   readonly clientId: string;
@@ -188,6 +253,8 @@ export interface LobbyRoomLike {
   readonly mesh: PeerMeshLike;
   readonly rtcConfiguration?: RTCConfiguration;
   readonly voice: VoiceChatLike;
+  readonly video?: VideoChatLike;
+  readonly state?: RoomSharedStateLike;
   getPeerPings(): Record<string, number>;
   getPeerPing(clientId: string): number | null;
   onConnectionChange(

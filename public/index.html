@@ -304,6 +304,18 @@
 
           <div class="topbar-right">
             <button
+              id="btn-open-chat"
+              class="icon-btn icon-btn-badge"
+              type="button"
+              title="Text Chat"
+              aria-label="Open text chat"
+            >
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              </svg>
+              <span id="chat-unread-badge" class="unread-badge hidden">0</span>
+            </button>
+            <button
               id="btn-open-invite"
               class="btn btn-secondary btn-sm"
               type="button"
@@ -618,6 +630,41 @@
               <ul id="invite-friends-list" class="item-list item-list-compact"></ul>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- MODAL: TEXT CHAT DRAWER -->
+      <div id="chat-modal" class="modal-backdrop modal-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="chat-modal-title">
+        <div class="sheet sheet-chat">
+          <div class="sheet-handle" aria-hidden="true"></div>
+          <div class="sheet-header">
+            <div>
+              <h2 id="chat-modal-title" class="sheet-title">Room Chat</h2>
+              <p class="sheet-subtitle">Ephemeral P2P messages for this session</p>
+            </div>
+            <button
+              id="btn-close-chat"
+              class="icon-btn"
+              type="button"
+              aria-label="Close chat"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+          <form id="chat-form" class="chat-composer">
+            <input
+              id="chat-input"
+              type="text"
+              class="input"
+              placeholder="Send a message or link…"
+              maxlength="1000"
+              autocomplete="off"
+            />
+            <button class="btn btn-primary btn-sm" type="submit">Send</button>
+          </form>
         </div>
       </div>
 

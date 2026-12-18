@@ -5,6 +5,7 @@ import {
   formatVolumePercent,
   getInitials,
   getRoomCodeFromUrl,
+  parseMessageSegments,
   sortParticipantsStable,
 } from '../src/utils.ts';
 
@@ -55,6 +56,23 @@ describe('Voice UI utility helpers', () => {
       'c1',
       'c2',
       'c3',
+    ]);
+  });
+
+  test('parses chat messages into safe text and URL link segments', () => {
+    expect(
+      parseMessageSegments('Check out https://lobby.serializer.ca/stats, cool!')
+    ).toEqual([
+      { type: 'text', value: 'Check out ' },
+      {
+        type: 'link',
+        value: 'https://lobby.serializer.ca/stats',
+        href: 'https://lobby.serializer.ca/stats',
+      },
+      { type: 'text', value: ', cool!' },
+    ]);
+    expect(parseMessageSegments('plain message')).toEqual([
+      { type: 'text', value: 'plain message' },
     ]);
   });
 });

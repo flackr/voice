@@ -233,6 +233,28 @@ input {
   border-color: var(--border-strong);
 }
 
+.icon-btn-badge {
+  position: relative;
+}
+
+.unread-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
 .input {
   width: 100%;
   background: var(--bg);
@@ -1652,8 +1674,122 @@ input {
   gap: 8px;
 }
 
+/* ---------------- Room Text Chat Drawer ---------------- */
+.sheet-chat {
+  height: 78dvh;
+  max-height: 85dvh;
+}
+
+.chat-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chat-empty {
+  margin: auto;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.86rem;
+  padding: 20px 12px;
+}
+
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 86%;
+  align-self: flex-start;
+}
+
+.chat-msg.mine {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.chat-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  padding: 0 4px;
+}
+
+.chat-msg-bubble {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 14px 14px 14px 4px;
+  padding: 8px 12px;
+  font-size: 0.9rem;
+  line-height: 1.4;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.chat-msg.mine .chat-msg-bubble {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  border-radius: 14px 14px 4px 14px;
+}
+
+.chat-msg-bubble a {
+  color: #93c5fd;
+  text-decoration: underline;
+}
+
+.chat-msg.mine .chat-msg-bubble a {
+  color: #e0e7ff;
+}
+
+.chat-composer {
+  display: flex;
+  gap: 8px;
+  padding: 10px 14px calc(12px + var(--safe-bottom));
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  flex-shrink: 0;
+}
+
+.chat-composer .input {
+  flex: 1;
+  min-width: 0;
+}
+
 /* ---------------- Desktop Responsive Enhancements ---------------- */
 @media (min-width: 720px) {
+  .modal-backdrop.modal-drawer {
+    align-items: stretch;
+    justify-content: flex-end;
+    padding: 0;
+  }
+
+  .modal-backdrop.modal-drawer .sheet-chat {
+    width: 390px;
+    max-width: 92vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: none;
+    border-left: 1px solid var(--border-strong);
+    animation: slideLeft 0.16s ease-out;
+  }
+
+  @keyframes slideLeft {
+    from {
+      opacity: 0;
+      transform: translateX(24px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
   .mobile-tabs {
     display: none;
   }

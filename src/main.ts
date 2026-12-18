@@ -6,12 +6,14 @@ import {
   LOBBY_SERVER_URL,
   removeFriendById,
   type AuthTokenResponse,
+  type ChatMessageEntry,
   type FriendEntry,
   type LobbyClientLike,
   type LobbyRoomLike,
   type RoomConnectionEvent,
   type RoomSummary,
   type RoomVisibility,
+  type VideoChatLike,
   type VoicePeerState,
   type VoiceTransmissionMode,
 } from './lobby-types.ts';
@@ -32,11 +34,13 @@ import {
 } from './video-media.ts';
 import {
   buildInviteUrl,
+  formatChatTime,
   formatVolumePercent,
   getAvatarHue,
   getInitials,
   getRoomCodeFromUrl,
   isEditableElement,
+  parseMessageSegments,
   setRoomCodeInUrl,
   sortParticipantsStable,
 } from './utils.ts';
@@ -62,11 +66,15 @@ class VoiceApp {
   #client: LobbyClientLike | null = null;
   #auth: AuthTokenResponse | null = null;
   #activeRoom: LobbyRoomLike | null = null;
-  #videoMedia: VideoMediaManager | null = null;
+  #videoMedia: VideoChatLike | null = null;
+  #fallbackVideoMedia: VideoMediaManager | null = null;
   #videoStreams: ActiveVideoStream[] = [];
   #videoElements: Map<string, HTMLVideoElement> = new Map();
   #pinnedStreamKey: string | null = null;
   #spotlightMinimized: boolean = false;
+  #chatMessages: ChatMessageEntry[] = [];
+  #seenChatIds: Set<string> = new Set();
+  #unreadChatCount: number = 0;
   #rooms: RoomSummary[] = [];
   #friends: FriendEntry[] = [];
   #participants: VoicePeerState[] = [];
@@ -208,6 +216,22 @@ class VoiceApp {
   #closePeerModal(): void {
     this.#selectedPeerClientId = null;
     el('peer-modal').classList.add('hidden');
+  }
+
+  #openChatModal(): void {
+    this.#unreadChatCount = 0;
+    this.#syncChatUnreadBadge();
+    this.#renderChatMessages();
+    el('chat-modal').classList.remove('hidden');
+    window.setTimeout(() => {
+      const list = el('chat-messages');
+      list.scrollTop = list.scrollHeight;
+      el<HTMLInputElement>('chat-input').focus();
+    }, 30);
+  }
+
+  #closeChatModal(): void {
+    el('chat-modal').classList.add('hidden');
   }
 
   // ---------------- Feedback Helpers ----------------
@@ -643,14 +667,45 @@ class VoiceApp {
       this.#receiveOnlyMode = false;
       this.#pinnedStreamKey = null;
       this.#spotlightMinimized = false;
+      this.#chatMessages = [];
+      this.#seenChatIds.clear();
+      this.#unreadChatCount = 0;
+      this.#syncChatUnreadBadge();
 
-      const videoMedia = new VideoMediaManager({
-        localClientId: room.clientId,
-        mesh: room.mesh,
-        rtcConfiguration: room.rtcConfiguration,
-      });
-      this.#videoMedia = videoMedia;
-      this.#videoStreams = [];
+      // Prefer native Lobby SDK room.video (includes /stats media bandwidth tracking);
+      // fall back to local VideoMediaManager only if an older cached lobby.min.js is loaded.
+      let unsubVideo: () => void;
+      if (room.video) {
+        this.#videoMedia = room.video;
+        this.#fallbackVideoMedia = null;
+        this.#videoStreams = room.video.getStreams() as ActiveVideoStream[];
+        unsubVideo = room.video.on('streams', (streams) => {
+          this.#handleVideoStreamsChanged(streams as ActiveVideoStream[]);
+        });
+      } else {
+        const fallback = new VideoMediaManager({
+          localClientId: room.clientId,
+          mesh: room.mesh,
+          rtcConfiguration: room.rtcConfiguration,
+        });
+        this.#fallbackVideoMedia = fallback;
+        this.#videoMedia = fallback as unknown as VideoChatLike;
+        this.#videoStreams = [];
+        unsubVideo = fallback.onChange((streams) => {
+          this.#handleVideoStreamsChanged(streams);
+        });
+      }
+
+      const unsubChat: Array<() => void> = [];
+      if (room.state) {
+        room.state.setDefaults({ messages: [] });
+        const syncMessages = () => {
+          const raw = room.state?.messages.get();
+          this.#handleChatMessagesUpdated(Array.isArray(raw) ? raw : []);
+        };
+        unsubChat.push(room.state.messages.on(syncMessages));
+        syncMessages();
+      }
 
       if (room.room.code) {
         setRoomCodeInUrl(room.room.code);
@@ -699,9 +754,8 @@ class VoiceApp {
             this.#renderInviteFriendsList();
           }
         }),
-        videoMedia.onChange((streams) => {
-          this.#handleVideoStreamsChanged(streams);
-        }),
+        unsubVideo,
+        ...unsubChat,
       ];
 
       this.#participants = sortParticipantsStable(room.voice.getParticipants());
@@ -796,7 +850,8 @@ class VoiceApp {
       unsub();
     }
     this.#unsubRoom = [];
-    this.#videoMedia?.destroy();
+    this.#fallbackVideoMedia?.destroy();
+    this.#fallbackVideoMedia = null;
     this.#videoMedia = null;
     this.#videoStreams = [];
     for (const video of this.#videoElements.values()) {
@@ -806,6 +861,10 @@ class VoiceApp {
     this.#videoElements.clear();
     this.#pinnedStreamKey = null;
     this.#spotlightMinimized = false;
+    this.#chatMessages = [];
+    this.#seenChatIds.clear();
+    this.#unreadChatCount = 0;
+    this.#syncChatUnreadBadge();
     el('spotlight-stage').classList.add('hidden');
     el('minimized-shares').classList.add('hidden');
     this.#activeRoom = null;
@@ -814,6 +873,7 @@ class VoiceApp {
     this.#receiveOnlyMode = false;
     this.#closePeerModal();
     this.#closeInviteModal();
+    this.#closeChatModal();
   }
 
   #applyStoredPeerAudio(participants: readonly VoicePeerState[]): void {
@@ -1059,6 +1119,127 @@ class VoiceApp {
       }
       this.#toast(
         err instanceof Error ? err.message : 'Unable to start screen share.',
+        true
+      );
+    }
+  }
+
+  // ---------------- Ephemeral Room Text Chat ----------------
+
+  #syncChatUnreadBadge(): void {
+    const badge = el('chat-unread-badge');
+    if (this.#unreadChatCount > 0) {
+      badge.textContent =
+        this.#unreadChatCount > 99 ? '99+' : String(this.#unreadChatCount);
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '0';
+      badge.classList.add('hidden');
+    }
+  }
+
+  #handleChatMessagesUpdated(messages: ChatMessageEntry[]): void {
+    const chatClosed = el('chat-modal').classList.contains('hidden');
+    const localUserId = this.#auth?.user.id;
+    let newlyArrivedRemote = 0;
+
+    for (const msg of messages) {
+      if (!msg || typeof msg.id !== 'string') continue;
+      if (!this.#seenChatIds.has(msg.id)) {
+        this.#seenChatIds.add(msg.id);
+        if (chatClosed && msg.userId !== localUserId) {
+          newlyArrivedRemote++;
+        }
+      }
+    }
+
+    this.#chatMessages = messages;
+    if (newlyArrivedRemote > 0) {
+      this.#unreadChatCount += newlyArrivedRemote;
+      this.#syncChatUnreadBadge();
+    }
+    if (!chatClosed) {
+      this.#renderChatMessages();
+    }
+  }
+
+  #renderChatMessages(): void {
+    const list = el('chat-messages');
+    const nearBottom =
+      list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+    list.innerHTML = '';
+
+    if (this.#chatMessages.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'chat-empty';
+      empty.textContent =
+        'No messages yet — drop a link or quick note for the room.';
+      list.appendChild(empty);
+      return;
+    }
+
+    const localUserId = this.#auth?.user.id;
+    for (const msg of this.#chatMessages) {
+      const row = document.createElement('div');
+      const isMine = localUserId !== undefined && msg.userId === localUserId;
+      row.className = isMine ? 'chat-msg mine' : 'chat-msg';
+
+      const meta = document.createElement('div');
+      meta.className = 'chat-msg-meta';
+      const author = document.createElement('span');
+      author.textContent = isMine ? 'You' : msg.alias || 'Participant';
+      const time = document.createElement('span');
+      time.textContent = formatChatTime(msg.ts);
+      meta.append(author, time);
+
+      const bubble = document.createElement('div');
+      bubble.className = 'chat-msg-bubble';
+      for (const seg of parseMessageSegments(msg.text || '')) {
+        if (seg.type === 'link' && seg.href) {
+          const a = document.createElement('a');
+          a.href = seg.href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = seg.value;
+          bubble.appendChild(a);
+        } else {
+          bubble.appendChild(document.createTextNode(seg.value));
+        }
+      }
+
+      row.append(meta, bubble);
+      list.appendChild(row);
+    }
+
+    if (nearBottom) {
+      list.scrollTop = list.scrollHeight;
+    }
+  }
+
+  async #sendChatMessage(): Promise<void> {
+    const room = this.#activeRoom;
+    const auth = this.#auth;
+    if (!room?.state || !auth) return;
+
+    const input = el<HTMLInputElement>('chat-input');
+    const text = input.value.trim();
+    if (!text) return;
+
+    input.value = '';
+    const entry: ChatMessageEntry = {
+      id: `${room.clientId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      userId: auth.user.id,
+      alias: auth.user.alias,
+      text,
+      ts: Date.now(),
+    };
+    this.#seenChatIds.add(entry.id);
+
+    try {
+      await room.state.ordered.messages.push(entry);
+    } catch (err) {
+      this.#toast(
+        err instanceof Error ? err.message : 'Failed to send message.',
         true
       );
     }
@@ -1853,6 +2034,19 @@ class VoiceApp {
     el('btn-leave-dock').addEventListener('click', () => {
       void this.#leaveActiveRoom();
     });
+    el('btn-open-chat').addEventListener('click', () => {
+      this.#openChatModal();
+    });
+    el('btn-close-chat').addEventListener('click', () => {
+      this.#closeChatModal();
+    });
+    el('chat-modal').addEventListener('click', (e) => {
+      if (e.target === el('chat-modal')) this.#closeChatModal();
+    });
+    el('chat-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      void this.#sendChatMessage();
+    });
     el('btn-open-invite').addEventListener('click', () => {
       this.#openInviteModal();
     });
@@ -1956,6 +2150,8 @@ class VoiceApp {
           this.#closePeerModal();
         } else if (!el('invite-modal').classList.contains('hidden')) {
           this.#closeInviteModal();
+        } else if (!el('chat-modal').classList.contains('hidden')) {
+          this.#closeChatModal();
         } else if (!el('settings-modal').classList.contains('hidden')) {
           this.#closeSettingsModal();
         }
