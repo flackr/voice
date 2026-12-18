@@ -25,6 +25,12 @@ import {
   type VoiceAppSettings,
 } from './settings.ts';
 import {
+  supportsCamera,
+  supportsScreenShare,
+  VideoMediaManager,
+  type ActiveVideoStream,
+} from './video-media.ts';
+import {
   buildInviteUrl,
   formatVolumePercent,
   getAvatarHue,
@@ -56,6 +62,11 @@ class VoiceApp {
   #client: LobbyClientLike | null = null;
   #auth: AuthTokenResponse | null = null;
   #activeRoom: LobbyRoomLike | null = null;
+  #videoMedia: VideoMediaManager | null = null;
+  #videoStreams: ActiveVideoStream[] = [];
+  #videoElements: Map<string, HTMLVideoElement> = new Map();
+  #pinnedStreamKey: string | null = null;
+  #spotlightMinimized: boolean = false;
   #rooms: RoomSummary[] = [];
   #friends: FriendEntry[] = [];
   #participants: VoicePeerState[] = [];
@@ -630,6 +641,16 @@ class VoiceApp {
       this.#activeRoom = room;
       this.#appliedPeerAudioKeys.clear();
       this.#receiveOnlyMode = false;
+      this.#pinnedStreamKey = null;
+      this.#spotlightMinimized = false;
+
+      const videoMedia = new VideoMediaManager({
+        localClientId: room.clientId,
+        mesh: room.mesh,
+        rtcConfiguration: room.rtcConfiguration,
+      });
+      this.#videoMedia = videoMedia;
+      this.#videoStreams = [];
 
       if (room.room.code) {
         setRoomCodeInUrl(room.room.code);
@@ -661,6 +682,8 @@ class VoiceApp {
         room.voice.on('participants', (participants) => {
           this.#participants = sortParticipantsStable(participants);
           this.#applyStoredPeerAudio(this.#participants);
+          this.#syncRemoteScreenAudioVolumes();
+          this.#renderSpotlight();
           this.#renderSpeakerGrid();
           if (this.#selectedPeerClientId) {
             const selected = this.#participants.find(
@@ -676,12 +699,16 @@ class VoiceApp {
             this.#renderInviteFriendsList();
           }
         }),
+        videoMedia.onChange((streams) => {
+          this.#handleVideoStreamsChanged(streams);
+        }),
       ];
 
       this.#participants = sortParticipantsStable(room.voice.getParticipants());
       this.#applyStoredPeerAudio(this.#participants);
       this.#showView('room');
       this.#syncRoomDock();
+      this.#renderSpotlight();
       this.#renderSpeakerGrid();
 
       // Auto-connect voice audio on room entry.
@@ -769,6 +796,18 @@ class VoiceApp {
       unsub();
     }
     this.#unsubRoom = [];
+    this.#videoMedia?.destroy();
+    this.#videoMedia = null;
+    this.#videoStreams = [];
+    for (const video of this.#videoElements.values()) {
+      video.pause();
+      video.srcObject = null;
+    }
+    this.#videoElements.clear();
+    this.#pinnedStreamKey = null;
+    this.#spotlightMinimized = false;
+    el('spotlight-stage').classList.add('hidden');
+    el('minimized-shares').classList.add('hidden');
     this.#activeRoom = null;
     this.#participants = [];
     this.#appliedPeerAudioKeys.clear();
@@ -790,6 +829,238 @@ class VoiceApp {
           muted: stored.muted,
         });
       }
+    }
+  }
+
+  // ---------------- Video & Screen Share UI ----------------
+
+  #handleVideoStreamsChanged(streams: ActiveVideoStream[]): void {
+    const prevScreenKeys = new Set(
+      this.#videoStreams.filter((s) => s.kind === 'screen').map((s) => s.key)
+    );
+    this.#videoStreams = streams;
+
+    // Clean up cached <video> elements for stopped streams.
+    const activeKeys = new Set(streams.map((s) => s.key));
+    for (const [key, video] of this.#videoElements.entries()) {
+      if (!activeKeys.has(key)) {
+        video.pause();
+        video.srcObject = null;
+        this.#videoElements.delete(key);
+      }
+    }
+
+    // Auto-spotlight any newly started screen share.
+    const newScreen = streams.find(
+      (s) => s.kind === 'screen' && !prevScreenKeys.has(s.key)
+    );
+    if (newScreen) {
+      this.#pinnedStreamKey = newScreen.key;
+      this.#spotlightMinimized = false;
+    } else if (
+      this.#pinnedStreamKey &&
+      !activeKeys.has(this.#pinnedStreamKey)
+    ) {
+      // Previously pinned stream ended: fall back to another screen share if any.
+      const fallbackScreen = streams.find((s) => s.kind === 'screen');
+      this.#pinnedStreamKey = fallbackScreen ? fallbackScreen.key : null;
+      this.#spotlightMinimized = false;
+    }
+
+    this.#syncRoomDock();
+    this.#renderSpotlight();
+    this.#renderSpeakerGrid();
+  }
+
+  #getStreamOwnerName(stream: ActiveVideoStream): string {
+    if (stream.isLocal) {
+      return this.#auth?.user.alias || 'You';
+    }
+    const peer = this.#participants.find(
+      (p) => p.clientId === stream.ownerClientId
+    );
+    if (peer) return peer.alias || peer.username || 'Participant';
+    const meshEntry = this.#activeRoom?.mesh.getPeerEntry(stream.ownerClientId);
+    return meshEntry?.alias || meshEntry?.username || 'Participant';
+  }
+
+  #getStreamLabel(stream: ActiveVideoStream): string {
+    const owner = stream.isLocal ? 'Your' : `${this.#getStreamOwnerName(stream)}'s`;
+    return stream.kind === 'screen' ? `${owner} Screen` : `${owner} Camera`;
+  }
+
+  #getOrCreateVideoElement(stream: ActiveVideoStream): HTMLVideoElement {
+    let video = this.#videoElements.get(stream.key);
+    if (!video) {
+      video = document.createElement('video');
+      video.autoplay = true;
+      video.playsInline = true;
+      this.#videoElements.set(stream.key, video);
+    }
+
+    if (video.srcObject !== (stream.stream as unknown as MediaStream)) {
+      video.srcObject = stream.stream as unknown as MediaStream;
+      void video.play().catch(() => {
+        // Ignore autoplay rejection.
+      });
+    }
+
+    const shouldMirror =
+      stream.isLocal &&
+      stream.kind === 'camera' &&
+      this.#videoMedia?.facingMode === 'user';
+    video.classList.toggle('mirrored', shouldMirror);
+
+    // Local previews and camera videos are always muted (voice audio goes through room.voice).
+    // Remote screen shares with system/tab audio obey masterVolume * peer volume & peer mute.
+    if (stream.isLocal || stream.kind === 'camera' || !stream.hasAudio) {
+      video.muted = true;
+    } else {
+      const peer = this.#participants.find(
+        (p) => p.clientId === stream.ownerClientId
+      );
+      const peerMuted = peer?.muted ?? false;
+      const peerVol = peer?.volume ?? 1;
+      const masterVol = this.#settings.get().masterVolume;
+      video.muted = peerMuted;
+      video.volume = Math.min(1, Math.max(0, masterVol * peerVol));
+    }
+
+    return video;
+  }
+
+  #syncRemoteScreenAudioVolumes(): void {
+    for (const stream of this.#videoStreams) {
+      if (!stream.isLocal && stream.kind === 'screen' && stream.hasAudio) {
+        this.#getOrCreateVideoElement(stream);
+      }
+    }
+  }
+
+  #getSpotlightStream(): ActiveVideoStream | null {
+    if (this.#spotlightMinimized) return null;
+    if (this.#pinnedStreamKey) {
+      const pinned = this.#videoStreams.find(
+        (s) => s.key === this.#pinnedStreamKey
+      );
+      if (pinned) return pinned;
+    }
+    return this.#videoStreams.find((s) => s.kind === 'screen') ?? null;
+  }
+
+  #renderSpotlight(): void {
+    const stage = el('spotlight-stage');
+    const host = el('spotlight-video-host');
+    const switcher = el('spotlight-switcher');
+    const minimizedBar = el('minimized-shares');
+
+    const spotlight = this.#getSpotlightStream();
+    const screenShares = this.#videoStreams.filter((s) => s.kind === 'screen');
+
+    if (!spotlight) {
+      stage.classList.add('hidden');
+      host.innerHTML = '';
+
+      // Show restore pills if any screen shares are active while minimized.
+      if (screenShares.length > 0) {
+        minimizedBar.innerHTML = '';
+        for (const share of screenShares) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'share-chip';
+          btn.innerHTML = `<span class="share-chip-dot"></span>`;
+          btn.appendChild(document.createTextNode(`View ${this.#getStreamLabel(share)}`));
+          btn.addEventListener('click', () => {
+            this.#pinnedStreamKey = share.key;
+            this.#spotlightMinimized = false;
+            this.#renderSpotlight();
+            this.#renderSpeakerGrid();
+          });
+          minimizedBar.appendChild(btn);
+        }
+        minimizedBar.classList.remove('hidden');
+      } else {
+        minimizedBar.classList.add('hidden');
+        minimizedBar.innerHTML = '';
+      }
+      return;
+    }
+
+    minimizedBar.classList.add('hidden');
+    minimizedBar.innerHTML = '';
+    stage.classList.remove('hidden');
+    el('spotlight-label').textContent = this.#getStreamLabel(spotlight);
+
+    const video = this.#getOrCreateVideoElement(spotlight);
+    if (video.parentElement !== host) {
+      host.innerHTML = '';
+      host.appendChild(video);
+    }
+
+    const canPip =
+      'pictureInPictureEnabled' in document &&
+      Boolean(
+        (document as Document & { pictureInPictureEnabled?: boolean })
+          .pictureInPictureEnabled
+      );
+    el('btn-spotlight-pip').classList.toggle('hidden', !canPip);
+
+    // Switcher pills when multiple streams can be spotlighted (e.g. multiple screen shares).
+    if (screenShares.length > 1) {
+      switcher.innerHTML = '';
+      for (const share of screenShares) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `share-chip${share.key === spotlight.key ? ' active' : ''}`;
+        chip.innerHTML = `<span class="share-chip-dot"></span>`;
+        chip.appendChild(document.createTextNode(this.#getStreamLabel(share)));
+        chip.addEventListener('click', () => {
+          this.#pinnedStreamKey = share.key;
+          this.#spotlightMinimized = false;
+          this.#renderSpotlight();
+          this.#renderSpeakerGrid();
+        });
+        switcher.appendChild(chip);
+      }
+      switcher.classList.remove('hidden');
+    } else {
+      switcher.classList.add('hidden');
+      switcher.innerHTML = '';
+    }
+  }
+
+  async #toggleCamera(): Promise<void> {
+    if (!this.#videoMedia) return;
+    if (this.#videoMedia.isSharing('camera')) {
+      this.#videoMedia.stopShare('camera');
+      return;
+    }
+    try {
+      await this.#videoMedia.startCamera();
+    } catch (err) {
+      this.#toast(
+        err instanceof Error ? err.message : 'Unable to access camera.',
+        true
+      );
+    }
+  }
+
+  async #toggleScreenShare(): Promise<void> {
+    if (!this.#videoMedia) return;
+    if (this.#videoMedia.isSharing('screen')) {
+      this.#videoMedia.stopShare('screen');
+      return;
+    }
+    try {
+      await this.#videoMedia.startScreenShare(true);
+    } catch (err) {
+      if (err instanceof Error && err.name === 'NotAllowedError') {
+        return; // User cancelled screen picker.
+      }
+      this.#toast(
+        err instanceof Error ? err.message : 'Unable to start screen share.',
+        true
+      );
     }
   }
 
@@ -834,6 +1105,14 @@ class VoiceApp {
     const grid = el('speaker-grid');
     grid.innerHTML = '';
 
+    const spotlight = this.#getSpotlightStream();
+    const cameraByKey = new Map<string, ActiveVideoStream>();
+    for (const s of this.#videoStreams) {
+      if (s.kind === 'camera') {
+        cameraByKey.set(s.key, s);
+      }
+    }
+
     const totalCount = 1 + this.#participants.length;
     el('room-count-text').textContent =
       totalCount === 1 ? '1 in room' : `${totalCount} in room`;
@@ -841,24 +1120,14 @@ class VoiceApp {
     // 1. Local user tile
     const localTile = document.createElement('div');
     const localSpeaking = room.voice.connected && room.voice.isSpeaking;
-    const localMuted = !room.voice.connected || room.voice.muted || this.#receiveOnlyMode;
-    localTile.className = `speaker-tile${localSpeaking ? ' speaking' : ''}`;
-    localTile.setAttribute('role', 'listitem');
+    const localMuted =
+      !room.voice.connected || room.voice.muted || this.#receiveOnlyMode;
+    const localCam = cameraByKey.get('local:camera') ?? null;
+    const showLocalVideoInTile =
+      Boolean(localCam) && spotlight?.key !== 'local:camera';
 
-    const localAvatarWrap = document.createElement('div');
-    localAvatarWrap.className = 'avatar-wrap';
-    localAvatarWrap.appendChild(
-      this.#createAvatarEl(this.#auth.user.alias, `u:${this.#auth.user.id}`)
-    );
-    if (localSpeaking) {
-      localAvatarWrap.appendChild(this.#createSpeakingBars());
-    } else if (localMuted) {
-      const badge = document.createElement('span');
-      badge.className = 'tile-mute-badge';
-      badge.textContent = '🔇';
-      badge.title = this.#receiveOnlyMode ? 'Listen only' : 'Muted';
-      localAvatarWrap.appendChild(badge);
-    }
+    localTile.className = `speaker-tile${localSpeaking ? ' speaking' : ''}${showLocalVideoInTile ? ' has-video' : ''}`;
+    localTile.setAttribute('role', 'listitem');
 
     const localName = document.createElement('div');
     localName.className = 'speaker-name';
@@ -889,17 +1158,89 @@ class VoiceApp {
             : 'VAD Ready';
     }
     localBadges.appendChild(localPill);
+    if (localCam && spotlight?.key === 'local:camera') {
+      const sp = document.createElement('span');
+      sp.className = 'mini-pill mini-pill-accent';
+      sp.textContent = 'In Spotlight';
+      localBadges.appendChild(sp);
+    }
 
-    localTile.append(localAvatarWrap, localName, localBadges);
+    if (showLocalVideoInTile && localCam) {
+      const videoHost = document.createElement('div');
+      videoHost.className = 'tile-video-host';
+      videoHost.appendChild(this.#getOrCreateVideoElement(localCam));
+
+      const actions = document.createElement('div');
+      actions.className = 'tile-video-actions';
+
+      const flipBtn = document.createElement('button');
+      flipBtn.type = 'button';
+      flipBtn.className = 'tile-mini-btn';
+      flipBtn.title = 'Switch camera';
+      flipBtn.setAttribute('aria-label', 'Switch camera');
+      flipBtn.textContent = '↻';
+      flipBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void this.#videoMedia?.flipCamera().catch((err) => {
+          this.#toast(
+            err instanceof Error ? err.message : 'Unable to switch camera.',
+            true
+          );
+        });
+      });
+
+      const pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = 'tile-mini-btn';
+      pinBtn.title = 'Spotlight camera';
+      pinBtn.setAttribute('aria-label', 'Spotlight your camera');
+      pinBtn.textContent = '⤢';
+      pinBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.#pinnedStreamKey = localCam.key;
+        this.#spotlightMinimized = false;
+        this.#renderSpotlight();
+        this.#renderSpeakerGrid();
+      });
+
+      actions.append(flipBtn, pinBtn);
+
+      const footer = document.createElement('div');
+      footer.className = 'tile-video-footer';
+      footer.append(localName, localBadges);
+
+      localTile.append(videoHost, actions, footer);
+    } else {
+      const localAvatarWrap = document.createElement('div');
+      localAvatarWrap.className = 'avatar-wrap';
+      localAvatarWrap.appendChild(
+        this.#createAvatarEl(this.#auth.user.alias, `u:${this.#auth.user.id}`)
+      );
+      if (localSpeaking) {
+        localAvatarWrap.appendChild(this.#createSpeakingBars());
+      } else if (localMuted) {
+        const badge = document.createElement('span');
+        badge.className = 'tile-mute-badge';
+        badge.textContent = '🔇';
+        badge.title = this.#receiveOnlyMode ? 'Listen only' : 'Muted';
+        localAvatarWrap.appendChild(badge);
+      }
+      localTile.append(localAvatarWrap, localName, localBadges);
+    }
     grid.appendChild(localTile);
 
     // 2. Remote peer tiles
     for (const peer of this.#participants) {
-      const tile = document.createElement('button');
-      tile.type = 'button';
+      const tile = document.createElement('div');
       const isSpeaking = peer.voiceJoined && peer.speaking && !peer.muted;
-      tile.className = `speaker-tile selectable${isSpeaking ? ' speaking' : ''}${peer.muted ? ' locally-muted' : ''}`;
-      tile.setAttribute('role', 'listitem');
+      const peerCamKey = `${peer.clientId}:camera`;
+      const peerCam = cameraByKey.get(peerCamKey) ?? null;
+      const showPeerVideoInTile =
+        Boolean(peerCam) && spotlight?.key !== peerCamKey;
+
+      tile.className = `speaker-tile selectable${isSpeaking ? ' speaking' : ''}${peer.muted ? ' locally-muted' : ''}${showPeerVideoInTile ? ' has-video' : ''}`;
+      tile.setAttribute('role', 'button');
+      tile.tabIndex = 0;
       tile.setAttribute(
         'aria-label',
         `${peer.alias || peer.username || 'Peer'}, volume ${formatVolumePercent(peer.volume)}`
@@ -907,25 +1248,12 @@ class VoiceApp {
       tile.addEventListener('click', () => {
         this.#openPeerModal(peer.clientId);
       });
-
-      const avatarWrap = document.createElement('div');
-      avatarWrap.className = 'avatar-wrap';
-      avatarWrap.appendChild(
-        this.#createAvatarEl(
-          peer.alias || peer.username || peer.clientId,
-          getPeerStorageKey(peer)
-        )
-      );
-
-      if (isSpeaking) {
-        avatarWrap.appendChild(this.#createSpeakingBars());
-      } else if (peer.muted || peer.remoteMuted) {
-        const badge = document.createElement('span');
-        badge.className = 'tile-mute-badge';
-        badge.textContent = '🔇';
-        badge.title = peer.muted ? 'Muted by you' : 'Peer muted mic';
-        avatarWrap.appendChild(badge);
-      }
+      tile.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          this.#openPeerModal(peer.clientId);
+        }
+      });
 
       const nameEl = document.createElement('div');
       nameEl.className = 'speaker-name';
@@ -979,7 +1307,55 @@ class VoiceApp {
         badges.appendChild(ping);
       }
 
-      tile.append(avatarWrap, nameEl, badges);
+      if (showPeerVideoInTile && peerCam) {
+        const videoHost = document.createElement('div');
+        videoHost.className = 'tile-video-host';
+        videoHost.appendChild(this.#getOrCreateVideoElement(peerCam));
+
+        const actions = document.createElement('div');
+        actions.className = 'tile-video-actions';
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'tile-mini-btn';
+        pinBtn.title = 'Spotlight video';
+        pinBtn.setAttribute('aria-label', `Spotlight ${nameEl.textContent}'s video`);
+        pinBtn.textContent = '⤢';
+        pinBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.#pinnedStreamKey = peerCam.key;
+          this.#spotlightMinimized = false;
+          this.#renderSpotlight();
+          this.#renderSpeakerGrid();
+        });
+        actions.appendChild(pinBtn);
+
+        const footer = document.createElement('div');
+        footer.className = 'tile-video-footer';
+        footer.append(nameEl, badges);
+
+        tile.append(videoHost, actions, footer);
+      } else {
+        const avatarWrap = document.createElement('div');
+        avatarWrap.className = 'avatar-wrap';
+        avatarWrap.appendChild(
+          this.#createAvatarEl(
+            peer.alias || peer.username || peer.clientId,
+            getPeerStorageKey(peer)
+          )
+        );
+
+        if (isSpeaking) {
+          avatarWrap.appendChild(this.#createSpeakingBars());
+        } else if (peer.muted || peer.remoteMuted) {
+          const badge = document.createElement('span');
+          badge.className = 'tile-mute-badge';
+          badge.textContent = '🔇';
+          badge.title = peer.muted ? 'Muted by you' : 'Peer muted mic';
+          avatarWrap.appendChild(badge);
+        }
+        tile.append(avatarWrap, nameEl, badges);
+      }
+
       grid.appendChild(tile);
     }
 
@@ -1021,6 +1397,22 @@ class VoiceApp {
     el('icon-mic-on').classList.toggle('hidden', muted);
     el('icon-mic-off').classList.toggle('hidden', !muted);
     el('btn-mute-label').textContent = muted ? 'Unmute' : 'Mute';
+
+    // Camera button
+    const camBtn = el('btn-camera-toggle');
+    camBtn.classList.toggle('hidden', !supportsCamera());
+    const camOn = Boolean(this.#videoMedia?.isSharing('camera'));
+    camBtn.classList.toggle('is-sharing', camOn);
+    camBtn.setAttribute('aria-pressed', String(camOn));
+    el('btn-camera-label').textContent = camOn ? 'Cam On' : 'Video';
+
+    // Screen share button
+    const screenBtn = el('btn-screen-toggle');
+    screenBtn.classList.toggle('hidden', !supportsScreenShare());
+    const screenOn = Boolean(this.#videoMedia?.isSharing('screen'));
+    screenBtn.classList.toggle('is-sharing', screenOn);
+    screenBtn.setAttribute('aria-pressed', String(screenOn));
+    el('btn-screen-label').textContent = screenOn ? 'Sharing' : 'Screen';
 
     // Push-to-Talk button
     const pttBtn = el('btn-ptt');
@@ -1226,6 +1618,7 @@ class VoiceApp {
         holdMs: s.vadHoldMs,
       });
       this.#activeRoom.voice.setMasterVolume(s.masterVolume);
+      this.#syncRemoteScreenAudioVolumes();
       this.#syncRoomDock();
       this.#renderSpeakerGrid();
     }
@@ -1488,6 +1881,42 @@ class VoiceApp {
       this.#activeRoom?.voice.setMuted(nextMuted);
       this.#syncRoomDock();
       this.#renderSpeakerGrid();
+    });
+
+    el('btn-camera-toggle').addEventListener('click', () => {
+      void this.#toggleCamera();
+    });
+
+    el('btn-screen-toggle').addEventListener('click', () => {
+      void this.#toggleScreenShare();
+    });
+
+    el('btn-spotlight-close').addEventListener('click', () => {
+      this.#spotlightMinimized = true;
+      this.#pinnedStreamKey = null;
+      this.#renderSpotlight();
+      this.#renderSpeakerGrid();
+    });
+
+    el('btn-spotlight-fullscreen').addEventListener('click', () => {
+      const frame = el('spotlight-stage').querySelector('.spotlight-frame');
+      if (!frame) return;
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      } else if (typeof frame.requestFullscreen === 'function') {
+        void frame.requestFullscreen().catch(() => {});
+      }
+    });
+
+    el('btn-spotlight-pip').addEventListener('click', () => {
+      const video = el('spotlight-video-host').querySelector('video') as
+        | (HTMLVideoElement & {
+            requestPictureInPicture?: () => Promise<unknown>;
+          })
+        | null;
+      if (video && typeof video.requestPictureInPicture === 'function') {
+        void video.requestPictureInPicture().catch(() => {});
+      }
     });
 
     // Push-to-Talk touch/mouse button

@@ -155,6 +155,29 @@ export interface PeerPingUpdateEvent {
   pings: Record<string, number>;
 }
 
+export type MeshChannelName = 'ordered' | 'eventual' | 'transient';
+
+export interface PeerMeshLike {
+  onMessage(
+    listener: (
+      fromClientId: string,
+      channel: MeshChannelName,
+      data: unknown
+    ) => void
+  ): () => void;
+  onPeerReady(listener: (entry: PeerDirectoryEntry) => void): () => void;
+  onPeerLeft(listener: (clientId: string) => void): () => void;
+  getPeerEntry(clientId: string): PeerDirectoryEntry | undefined;
+  getAllPeerEntries(): PeerDirectoryEntry[];
+  getReadyPeerIds(): string[];
+  sendTo(
+    targetClientId: string,
+    channel: MeshChannelName,
+    data: unknown
+  ): boolean;
+  broadcast(channel: MeshChannelName, data: unknown): void;
+}
+
 export interface LobbyRoomLike {
   readonly room: RoomSummary;
   readonly clientId: string;
@@ -162,6 +185,8 @@ export interface LobbyRoomLike {
   readonly isBroadcaster: boolean;
   readonly epoch: number;
   readonly connectionStatus: RoomConnectionStatus;
+  readonly mesh: PeerMeshLike;
+  readonly rtcConfiguration?: RTCConfiguration;
   readonly voice: VoiceChatLike;
   getPeerPings(): Record<string, number>;
   getPeerPing(clientId: string): number | null;

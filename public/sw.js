@@ -1,4 +1,4 @@
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 const CACHE_NAME = `lobby-voice-v${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = [

@@ -333,8 +333,51 @@
 
         <div id="room-banner" class="banner banner-warn hidden" role="status"></div>
 
-        <!-- Speaker Stage -->
+        <!-- Speaker & Media Stage -->
         <main class="speaker-stage">
+          <!-- Spotlight Stage (Screen Shares & Pinned Video) -->
+          <section id="spotlight-stage" class="spotlight-stage hidden" aria-label="Shared video spotlight">
+            <div class="spotlight-frame">
+              <div id="spotlight-video-host" class="spotlight-video-host"></div>
+              <div class="spotlight-overlay-top">
+                <span id="spotlight-label" class="spotlight-badge">Screen Share</span>
+                <div class="spotlight-actions">
+                  <button
+                    id="btn-spotlight-pip"
+                    class="spotlight-btn hidden"
+                    type="button"
+                    title="Picture in Picture"
+                    aria-label="Picture in Picture"
+                  >
+                    PiP
+                  </button>
+                  <button
+                    id="btn-spotlight-fullscreen"
+                    class="spotlight-btn"
+                    type="button"
+                    title="Fullscreen"
+                    aria-label="Toggle fullscreen"
+                  >
+                    ⛶
+                  </button>
+                  <button
+                    id="btn-spotlight-close"
+                    class="spotlight-btn"
+                    type="button"
+                    title="Minimize spotlight"
+                    aria-label="Minimize spotlight"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="spotlight-switcher" class="spotlight-switcher hidden"></div>
+          </section>
+
+          <!-- Minimized active screen share pills (if user minimized spotlight) -->
+          <div id="minimized-shares" class="minimized-shares hidden"></div>
+
           <div id="speaker-grid" class="speaker-grid" role="list"></div>
           <p id="stage-hint" class="stage-hint">
             Tap any participant to adjust their volume or add them as a friend.
@@ -362,7 +405,7 @@
               title="Connect or disconnect microphone"
               aria-label="Toggle voice connection"
             >
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
                 <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
               </svg>
@@ -376,13 +419,13 @@
               aria-pressed="false"
               aria-label="Mute microphone"
             >
-              <svg id="icon-mic-on" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg id="icon-mic-on" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
                 <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
                 <line x1="12" y1="19" x2="12" y2="23" />
                 <line x1="8" y1="23" x2="16" y2="23" />
               </svg>
-              <svg id="icon-mic-off" class="hidden" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg id="icon-mic-off" class="hidden" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="1" y1="1" x2="23" y2="23" />
                 <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
                 <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
@@ -390,6 +433,37 @@
                 <line x1="8" y1="23" x2="16" y2="23" />
               </svg>
               <span id="btn-mute-label">Mute</span>
+            </button>
+
+            <button
+              id="btn-camera-toggle"
+              class="dock-btn dock-btn-secondary"
+              type="button"
+              aria-pressed="false"
+              title="Share camera video"
+              aria-label="Toggle camera video"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="23 7 16 12 23 17 23 7" />
+                <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
+              </svg>
+              <span id="btn-camera-label">Video</span>
+            </button>
+
+            <button
+              id="btn-screen-toggle"
+              class="dock-btn dock-btn-secondary"
+              type="button"
+              aria-pressed="false"
+              title="Share your screen"
+              aria-label="Toggle screen share"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2" ry="2" />
+                <line x1="8" y1="21" x2="16" y2="21" />
+                <line x1="12" y1="17" x2="12" y2="21" />
+              </svg>
+              <span id="btn-screen-label">Screen</span>
             </button>
 
             <button
@@ -409,7 +483,7 @@
               title="Leave voice room"
               aria-label="Leave voice room"
             >
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 2.59 3.4z" />
                 <line x1="23" y1="1" x2="1" y2="23" />
               </svg>
