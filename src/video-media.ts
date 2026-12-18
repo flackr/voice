@@ -242,10 +242,20 @@ export class VideoMediaManager {
     };
   }
 
-  async startCamera(facingMode?: 'user' | 'environment'): Promise<void> {
+  async startCamera(
+    options?:
+      | {
+          facingMode?: 'user' | 'environment';
+          videoConstraints?: boolean | MediaTrackConstraints;
+        }
+      | 'user'
+      | 'environment'
+  ): Promise<void> {
     if (this.#destroyed) return;
-    if (facingMode) {
-      this.#facingMode = facingMode;
+    const opts =
+      typeof options === 'string' ? { facingMode: options } : (options ?? {});
+    if (opts.facingMode) {
+      this.#facingMode = opts.facingMode;
     }
 
     const getUserMedia =
@@ -262,7 +272,7 @@ export class VideoMediaManager {
 
     const stream = await getUserMedia({
       audio: false,
-      video: {
+      video: opts.videoConstraints ?? {
         facingMode: this.#facingMode,
         width: { ideal: 1280 },
         height: { ideal: 720 },

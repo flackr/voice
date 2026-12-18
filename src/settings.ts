@@ -21,6 +21,9 @@ export interface VoiceAppSettings {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
+  audioInputId: string;
+  audioOutputId: string;
+  videoInputId: string;
   defaultVisibility: RoomVisibility;
   peerAudio: Record<string, StoredPeerAudio>;
 }
@@ -37,6 +40,9 @@ export const DEFAULT_SETTINGS: VoiceAppSettings = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
+  audioInputId: '',
+  audioOutputId: '',
+  videoInputId: '',
   defaultVisibility: 'friends',
   peerAudio: {},
 };
@@ -171,6 +177,12 @@ export function sanitizeSettings(raw: unknown): VoiceAppSettings {
       typeof obj.autoGainControl === 'boolean'
         ? obj.autoGainControl
         : DEFAULT_SETTINGS.autoGainControl,
+    audioInputId:
+      typeof obj.audioInputId === 'string' ? obj.audioInputId : '',
+    audioOutputId:
+      typeof obj.audioOutputId === 'string' ? obj.audioOutputId : '',
+    videoInputId:
+      typeof obj.videoInputId === 'string' ? obj.videoInputId : '',
     defaultVisibility,
     peerAudio,
   };

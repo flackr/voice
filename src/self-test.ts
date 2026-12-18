@@ -86,6 +86,7 @@ export interface SelfTestAudioConstraints {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
+  deviceId?: string;
 }
 
 export interface MicSelfTestOptions {
@@ -93,6 +94,7 @@ export interface MicSelfTestOptions {
   holdMs: number;
   loopback: boolean;
   masterVolume: number;
+  outputDeviceId?: string;
   audioConstraints: SelfTestAudioConstraints;
   onSample: (result: VadSampleResult) => void;
   onStop?: () => void;
@@ -147,20 +149,30 @@ export class MicSelfTest {
     }
 
     // Create & resume AudioContext synchronously inside the user click gesture.
-    const audioContext = new AudioCtx();
+    const audioContext = new AudioCtx() as AudioContext & {
+      setSinkId?: (sinkId: string) => Promise<void>;
+    };
     const resumePromise =
       audioContext.state === 'suspended'
         ? audioContext.resume().catch(() => {})
         : Promise.resolve();
+    if (options.outputDeviceId && typeof audioContext.setSinkId === 'function') {
+      void audioContext.setSinkId(options.outputDeviceId).catch(() => {});
+    }
+
+    const constraints: MediaTrackConstraints = {
+      echoCancellation: options.audioConstraints.echoCancellation,
+      noiseSuppression: options.audioConstraints.noiseSuppression,
+      autoGainControl: options.audioConstraints.autoGainControl,
+    };
+    if (options.audioConstraints.deviceId) {
+      constraints.deviceId = { ideal: options.audioConstraints.deviceId };
+    }
 
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: options.audioConstraints.echoCancellation,
-          noiseSuppression: options.audioConstraints.noiseSuppression,
-          autoGainControl: options.audioConstraints.autoGainControl,
-        },
+        audio: constraints,
       });
     } catch (err) {
       void audioContext.close();
@@ -228,6 +240,7 @@ export class MicSelfTest {
     holdMs?: number;
     loopback?: boolean;
     masterVolume?: number;
+    outputDeviceId?: string;
   }): void {
     this.#evaluator.setConfig({
       threshold: config.threshold,
@@ -245,6 +258,14 @@ export class MicSelfTest {
     }
     if (config.masterVolume !== undefined) {
       this.#masterVolume = clamp(config.masterVolume, 0, 2);
+    }
+    if (config.outputDeviceId !== undefined && this.#audioContext) {
+      const ctx = this.#audioContext as AudioContext & {
+        setSinkId?: (sinkId: string) => Promise<void>;
+      };
+      if (typeof ctx.setSinkId === 'function') {
+        void ctx.setSinkId(config.outputDeviceId).catch(() => {});
+      }
     }
   }
 

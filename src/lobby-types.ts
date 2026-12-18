@@ -101,6 +101,7 @@ export interface VoiceConnectOptions {
   vadThreshold?: number;
   vadHoldMs?: number;
   masterVolume?: number;
+  outputDeviceId?: string;
 }
 
 export interface PeerAudioSettings {
@@ -117,6 +118,7 @@ export interface VoiceChatLike {
   readonly pushToTalkActive: boolean;
   readonly inputLevel: number;
   readonly masterVolume: number;
+  readonly outputDeviceId?: string;
   readonly vadThreshold: number;
   readonly vadHoldMs: number;
   connect(options?: VoiceConnectOptions): Promise<void>;
@@ -126,6 +128,7 @@ export interface VoiceChatLike {
   setPushToTalkActive(active: boolean): void;
   setVadConfig(config: { threshold?: number; holdMs?: number }): void;
   setMasterVolume(volume: number): void;
+  setOutputDevice?(deviceId: string): Promise<boolean>;
   setPeerAudio(clientId: string, settings: PeerAudioSettings): void;
   getParticipants(): VoicePeerState[];
   reconnectPeer(clientId: string): void;
@@ -217,7 +220,13 @@ export interface VideoChatLike {
     hasAudio: boolean;
   }>;
   startCamera(
-    options?: { facingMode?: 'user' | 'environment' } | 'user' | 'environment'
+    options?:
+      | {
+          facingMode?: 'user' | 'environment';
+          videoConstraints?: boolean | MediaTrackConstraints;
+        }
+      | 'user'
+      | 'environment'
   ): Promise<void>;
   flipCamera(): Promise<void>;
   startScreenShare(

@@ -37,6 +37,9 @@ describe('SettingsStore & audio curves', () => {
       masterVolume: 1.35,
       muted: true,
       echoCancellation: false,
+      audioInputId: 'mic-usb-1',
+      audioOutputId: 'speakerphone-1',
+      videoInputId: 'cam-front-1',
       defaultVisibility: 'private',
     });
 
@@ -52,6 +55,9 @@ describe('SettingsStore & audio curves', () => {
     expect(loaded.masterVolume).toBe(1.35);
     expect(loaded.muted).toBe(true);
     expect(loaded.echoCancellation).toBe(false);
+    expect(loaded.audioInputId).toBe('mic-usb-1');
+    expect(loaded.audioOutputId).toBe('speakerphone-1');
+    expect(loaded.videoInputId).toBe('cam-front-1');
     expect(loaded.defaultVisibility).toBe('private');
     expect(store2.getPeerAudio('u:42')).toEqual({ volume: 1.6, muted: false });
     expect(store2.getPeerAudio('u:99')).toEqual({ volume: 1, muted: true });

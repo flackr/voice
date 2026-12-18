@@ -75,6 +75,9 @@ class VoiceApp {
   #chatMessages: ChatMessageEntry[] = [];
   #seenChatIds: Set<string> = new Set();
   #unreadChatCount: number = 0;
+  #audioInputs: MediaDeviceInfo[] = [];
+  #audioOutputs: MediaDeviceInfo[] = [];
+  #videoInputs: MediaDeviceInfo[] = [];
   #rooms: RoomSummary[] = [];
   #friends: FriendEntry[] = [];
   #participants: VoicePeerState[] = [];
@@ -105,11 +108,13 @@ class VoiceApp {
       window.history.replaceState({}, '', canonical.toString());
     }
 
+    this.#bindViewportSync();
     this.#bindEvents();
     this.#syncSettingsUi(this.#settings.get());
     this.#syncVisibilityButtons();
     this.#updateAuthInviteBanner();
     this.#registerServiceWorker();
+    void this.#refreshDevices();
 
     try {
       const lobby = getLobbyGlobal();
@@ -175,6 +180,7 @@ class VoiceApp {
   #openSettingsModal(): void {
     this.#syncSettingsUi(this.#settings.get());
     this.#syncSelfTestControls();
+    void this.#refreshDevices();
     el('settings-modal').classList.remove('hidden');
   }
 
@@ -808,15 +814,20 @@ class VoiceApp {
         vadThreshold: s.vadThreshold,
         vadHoldMs: s.vadHoldMs,
         masterVolume: s.masterVolume,
+        outputDeviceId: s.audioOutputId || undefined,
         audioConstraints: receiveOnly
           ? undefined
           : {
               echoCancellation: s.echoCancellation,
               noiseSuppression: s.noiseSuppression,
               autoGainControl: s.autoGainControl,
+              ...(s.audioInputId
+                ? { deviceId: { ideal: s.audioInputId } }
+                : {}),
             },
       });
       this.#applyStoredPeerAudio(room.voice.getParticipants());
+      void this.#refreshDevices();
       this.#syncRoomDock();
       this.#renderSpeakerGrid();
     } catch (err) {
@@ -994,6 +1005,13 @@ class VoiceApp {
       const masterVol = this.#settings.get().masterVolume;
       video.muted = peerMuted;
       video.volume = Math.min(1, Math.max(0, masterVol * peerVol));
+      const outputId = this.#settings.get().audioOutputId;
+      const sinkVideo = video as HTMLVideoElement & {
+        setSinkId?: (id: string) => Promise<void>;
+      };
+      if (outputId && typeof sinkVideo.setSinkId === 'function') {
+        void sinkVideo.setSinkId(outputId).catch(() => {});
+      }
     }
 
     return video;
@@ -1105,8 +1123,21 @@ class VoiceApp {
       this.#videoMedia.stopShare('camera');
       return;
     }
+    const videoInputId = this.#settings.get().videoInputId;
     try {
-      await this.#videoMedia.startCamera();
+      await this.#videoMedia.startCamera(
+        videoInputId
+          ? {
+              videoConstraints: {
+                deviceId: { ideal: videoInputId },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+                frameRate: { ideal: 30 },
+              },
+            }
+          : {}
+      );
+      void this.#refreshDevices();
     } catch (err) {
       this.#toast(
         err instanceof Error ? err.message : 'Unable to access camera.',
@@ -1883,10 +1914,12 @@ class VoiceApp {
         holdMs: s.vadHoldMs,
         loopback: this.#selfTestLoopback,
         masterVolume: s.masterVolume,
+        outputDeviceId: s.audioOutputId || undefined,
         audioConstraints: {
           echoCancellation: s.echoCancellation,
           noiseSuppression: s.noiseSuppression,
           autoGainControl: s.autoGainControl,
+          deviceId: s.audioInputId || undefined,
         },
         onSample: (sample) => {
           this.#renderSelfTestSample(sample, false);
@@ -1895,6 +1928,7 @@ class VoiceApp {
           this.#syncSelfTestControls();
         },
       });
+      void this.#refreshDevices();
       this.#syncSelfTestControls();
     } catch (err) {
       errEl.textContent =
@@ -1913,6 +1947,224 @@ class VoiceApp {
         btn.dataset.visibility === this.#selectedVisibility
       );
     }
+  }
+
+  // ---------------- Viewport & Media Devices ----------------
+
+  #bindViewportSync(): void {
+    const syncViewport = () => {
+      const vv = window.visualViewport;
+      if (vv) {
+        document.documentElement.style.setProperty(
+          '--vvh',
+          `${Math.round(vv.height)}px`
+        );
+        document.documentElement.style.setProperty(
+          '--vvt',
+          `${Math.round(vv.offsetTop)}px`
+        );
+      } else {
+        document.documentElement.style.setProperty(
+          '--vvh',
+          `${window.innerHeight}px`
+        );
+        document.documentElement.style.setProperty('--vvt', '0px');
+      }
+
+      if (!el('chat-modal').classList.contains('hidden')) {
+        const list = el('chat-messages');
+        list.scrollTop = list.scrollHeight;
+      }
+    };
+
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    window.visualViewport?.addEventListener('resize', syncViewport);
+    window.visualViewport?.addEventListener('scroll', syncViewport);
+  }
+
+  #supportsAudioOutputSelection(): boolean {
+    const audioCtxProto = (
+      globalThis as unknown as {
+        AudioContext?: { prototype?: Record<string, unknown> };
+      }
+    ).AudioContext?.prototype;
+    const mediaElProto = (
+      globalThis as unknown as {
+        HTMLMediaElement?: { prototype?: Record<string, unknown> };
+      }
+    ).HTMLMediaElement?.prototype;
+    return Boolean(
+      (audioCtxProto && typeof audioCtxProto.setSinkId === 'function') ||
+        (mediaElProto && typeof mediaElProto.setSinkId === 'function')
+    );
+  }
+
+  async #refreshDevices(): Promise<void> {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.enumerateDevices
+    ) {
+      return;
+    }
+
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      this.#audioInputs = devices.filter(
+        (d) => d.kind === 'audioinput' && d.deviceId
+      );
+      this.#audioOutputs = devices.filter(
+        (d) => d.kind === 'audiooutput' && d.deviceId
+      );
+      this.#videoInputs = devices.filter(
+        (d) => d.kind === 'videoinput' && d.deviceId
+      );
+      this.#renderDeviceSelects();
+      this.#syncSpeakerToggleButton();
+    } catch {
+      // Ignore enumerateDevices errors when permissions are restricted.
+    }
+  }
+
+  #populateDeviceSelect(
+    selectEl: HTMLSelectElement,
+    devices: readonly MediaDeviceInfo[],
+    defaultLabel: string,
+    fallbackPrefix: string,
+    selectedId: string
+  ): void {
+    selectEl.innerHTML = '';
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = '';
+    defaultOpt.textContent = defaultLabel;
+    selectEl.appendChild(defaultOpt);
+
+    const seen = new Set<string>();
+    let idx = 1;
+    for (const dev of devices) {
+      if (dev.deviceId === 'default' || seen.has(dev.deviceId)) continue;
+      seen.add(dev.deviceId);
+      const opt = document.createElement('option');
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label || `${fallbackPrefix} ${idx}`;
+      selectEl.appendChild(opt);
+      idx++;
+    }
+
+    selectEl.value = seen.has(selectedId) ? selectedId : '';
+  }
+
+  #renderDeviceSelects(): void {
+    const s = this.#settings.get();
+    this.#populateDeviceSelect(
+      el<HTMLSelectElement>('select-audio-input'),
+      this.#audioInputs,
+      'System Default',
+      'Microphone',
+      s.audioInputId
+    );
+    this.#populateDeviceSelect(
+      el<HTMLSelectElement>('select-video-input'),
+      this.#videoInputs,
+      'Default Camera',
+      'Camera',
+      s.videoInputId
+    );
+
+    const outSelect = el<HTMLSelectElement>('select-audio-output');
+    const outHint = el('audio-output-hint');
+    const canRouteOutput = this.#supportsAudioOutputSelection();
+    this.#populateDeviceSelect(
+      outSelect,
+      this.#audioOutputs,
+      'System Default',
+      'Speaker',
+      s.audioOutputId
+    );
+    outSelect.disabled = !canRouteOutput;
+
+    if (!canRouteOutput) {
+      outHint.textContent =
+        'Speakerphone / audio output routing is controlled by your OS on this browser (e.g. Control Center on iOS).';
+      outHint.classList.remove('hidden');
+    } else if (this.#audioOutputs.length === 0) {
+      outHint.textContent =
+        'Grant microphone permission or join a room to list available speakers & Bluetooth outputs.';
+      outHint.classList.remove('hidden');
+    } else {
+      outHint.textContent = '';
+      outHint.classList.add('hidden');
+    }
+  }
+
+  #syncSpeakerToggleButton(): void {
+    const btn = el('btn-speaker-toggle');
+    const usableOutputs = this.#audioOutputs.filter(
+      (d) => d.deviceId && d.deviceId !== 'default'
+    );
+    const canSwitch =
+      this.#supportsAudioOutputSelection() && usableOutputs.length > 0;
+    btn.classList.toggle('hidden', !canSwitch);
+
+    const activeId = this.#settings.get().audioOutputId;
+    const activeDev = usableOutputs.find((d) => d.deviceId === activeId);
+    btn.classList.toggle('is-active', Boolean(activeId));
+    btn.title = activeDev
+      ? `Audio Output: ${activeDev.label || 'Custom'} (tap to switch)`
+      : 'Audio Output: System Default (tap to switch to speakerphone)';
+  }
+
+  async #applyAudioOutputDevice(deviceId: string): Promise<void> {
+    if (this.#activeRoom?.voice.setOutputDevice) {
+      await this.#activeRoom.voice.setOutputDevice(deviceId);
+    }
+    for (const stream of this.#videoStreams) {
+      if (!stream.isLocal && stream.kind === 'screen' && stream.hasAudio) {
+        const video = this.#videoElements.get(stream.key) as
+          | (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> })
+          | undefined;
+        if (video && typeof video.setSinkId === 'function') {
+          void video.setSinkId(deviceId).catch(() => {});
+        }
+      }
+    }
+    if (this.#selfTest.running) {
+      this.#selfTest.updateConfig({ outputDeviceId: deviceId });
+    }
+    this.#syncSpeakerToggleButton();
+  }
+
+  async #cycleAudioOutput(): Promise<void> {
+    const usable = this.#audioOutputs.filter(
+      (d) => d.deviceId && d.deviceId !== 'default'
+    );
+    if (usable.length === 0) return;
+
+    const currentId = this.#settings.get().audioOutputId;
+    const options: Array<{ id: string; label: string }> = [
+      { id: '', label: 'System Default' },
+      ...usable.map((d, i) => ({
+        id: d.deviceId,
+        label: d.label || `Speaker ${i + 1}`,
+      })),
+    ];
+
+    // If currently on System Default and a Speakerphone device exists, jump straight to it!
+    const speakerOption = options.find((o) =>
+      /speaker/i.test(o.label)
+    );
+    let next: { id: string; label: string };
+    if (!currentId && speakerOption) {
+      next = speakerOption;
+    } else {
+      const curIdx = options.findIndex((o) => o.id === currentId);
+      next = options[(curIdx + 1) % options.length];
+    }
+
+    this.#settings.update({ audioOutputId: next.id });
+    this.#renderDeviceSelects();
+    await this.#applyAudioOutputDevice(next.id);
+    this.#toast(`Audio output: ${next.label}`);
   }
 
   // ---------------- PWA Install & Service Worker ----------------
@@ -2043,6 +2295,9 @@ class VoiceApp {
     });
     el('btn-leave-dock').addEventListener('click', () => {
       void this.#leaveActiveRoom();
+    });
+    el('btn-speaker-toggle').addEventListener('click', () => {
+      void this.#cycleAudioOutput();
     });
     el('btn-open-chat').addEventListener('click', () => {
       this.#openChatModal();
@@ -2352,6 +2607,52 @@ class VoiceApp {
       }
     );
 
+    el('btn-refresh-devices').addEventListener('click', () => {
+      void this.#refreshDevices();
+    });
+
+    el<HTMLSelectElement>('select-audio-input').addEventListener(
+      'change',
+      async (e) => {
+        const audioInputId = (e.target as HTMLSelectElement).value;
+        this.#settings.update({ audioInputId });
+        if (this.#selfTest.running) {
+          this.#selfTest.stop();
+          await this.#toggleSelfTest();
+        }
+        if (this.#activeRoom?.voice.connected && !this.#receiveOnlyMode) {
+          this.#activeRoom.voice.disconnect();
+          await this.#connectVoiceInRoom(false);
+          this.#toast('Switched microphone.');
+        }
+      }
+    );
+
+    el<HTMLSelectElement>('select-audio-output').addEventListener(
+      'change',
+      async (e) => {
+        const audioOutputId = (e.target as HTMLSelectElement).value;
+        this.#settings.update({ audioOutputId });
+        await this.#applyAudioOutputDevice(audioOutputId);
+      }
+    );
+
+    el<HTMLSelectElement>('select-video-input').addEventListener(
+      'change',
+      async (e) => {
+        const videoInputId = (e.target as HTMLSelectElement).value;
+        this.#settings.update({ videoInputId });
+        if (this.#videoMedia?.isSharing('camera')) {
+          this.#videoMedia.stopShare('camera');
+          await this.#toggleCamera();
+        }
+      }
+    );
+
+    navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+      void this.#refreshDevices();
+    });
+
     const onProcessingChange = () => {
       const updated = this.#settings.update({
         echoCancellation: el<HTMLInputElement>('toggle-echo').checked,
@@ -2372,6 +2673,8 @@ class VoiceApp {
       this.#selectedVisibility = reset.defaultVisibility;
       this.#syncVisibilityButtons();
       this.#syncSettingsUi(reset);
+      this.#renderDeviceSelects();
+      void this.#applyAudioOutputDevice('');
       this.#toast('Settings reset to defaults.');
     });
   }
