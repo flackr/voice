@@ -11,7 +11,10 @@ export interface StoredPeerAudio {
   muted: boolean;
 }
 
+export type ThemePreference = 'system' | 'dark' | 'light';
+
 export interface VoiceAppSettings {
+  theme: ThemePreference;
   mode: VoiceTransmissionMode;
   vadThreshold: number; // RMS 0.001..0.35
   vadHoldMs: number; // 50..1200
@@ -31,6 +34,7 @@ export interface VoiceAppSettings {
 export const SETTINGS_STORAGE_KEY = 'lobby-voice:settings:v1';
 
 export const DEFAULT_SETTINGS: VoiceAppSettings = {
+  theme: 'system',
   mode: 'voice-activity',
   vadThreshold: 0.025,
   vadHoldMs: 300,
@@ -46,6 +50,8 @@ export const DEFAULT_SETTINGS: VoiceAppSettings = {
   defaultVisibility: 'friends',
   peerAudio: {},
 };
+
+const VALID_THEMES: readonly ThemePreference[] = ['system', 'dark', 'light'];
 
 const VALID_MODES: readonly VoiceTransmissionMode[] = [
   'voice-activity',
@@ -119,6 +125,9 @@ export function sanitizeSettings(raw: unknown): VoiceAppSettings {
     return { ...DEFAULT_SETTINGS, peerAudio: {} };
   }
   const obj = raw as Record<string, unknown>;
+  const theme = VALID_THEMES.includes(obj.theme as ThemePreference)
+    ? (obj.theme as ThemePreference)
+    : DEFAULT_SETTINGS.theme;
   const mode = VALID_MODES.includes(obj.mode as VoiceTransmissionMode)
     ? (obj.mode as VoiceTransmissionMode)
     : DEFAULT_SETTINGS.mode;
@@ -147,6 +156,7 @@ export function sanitizeSettings(raw: unknown): VoiceAppSettings {
   }
 
   return {
+    theme,
     mode,
     vadThreshold:
       typeof obj.vadThreshold === 'number' && Number.isFinite(obj.vadThreshold)

@@ -24,6 +24,7 @@ import {
   meterPercentToRms,
   rmsToMeterPercent,
   SettingsStore,
+  type ThemePreference,
   type VoiceAppSettings,
 } from './settings.ts';
 import {
@@ -108,6 +109,7 @@ class VoiceApp {
       window.history.replaceState({}, '', canonical.toString());
     }
 
+    this.#applyTheme(this.#settings.get().theme);
     this.#bindViewportSync();
     this.#bindEvents();
     this.#syncSettingsUi(this.#settings.get());
@@ -1793,7 +1795,34 @@ class VoiceApp {
 
   // ---------------- Settings & Self-Test ----------------
 
+  #applyTheme(theme: ThemePreference): void {
+    const root = document.documentElement;
+    if (theme === 'dark' || theme === 'light') {
+      root.dataset.theme = theme;
+    } else {
+      delete root.dataset.theme;
+    }
+
+    const isLight =
+      theme === 'light' ||
+      (theme === 'system' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: light)').matches);
+    const meta = document.getElementById('meta-theme-color');
+    if (meta) {
+      meta.setAttribute('content', isLight ? '#f3f6fb' : '#0d1117');
+    }
+  }
+
   #syncSettingsUi(s: VoiceAppSettings): void {
+    this.#applyTheme(s.theme);
+
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.theme-row .seg-btn[data-theme-choice]'
+    )) {
+      btn.classList.toggle('active', btn.dataset.themeChoice === s.theme);
+    }
+
     for (const btn of document.querySelectorAll<HTMLButtonElement>(
       '.mode-card[data-mode]'
     )) {
@@ -2555,6 +2584,24 @@ class VoiceApp {
     el('settings-modal').addEventListener('click', (e) => {
       if (e.target === el('settings-modal')) this.#closeSettingsModal();
     });
+
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.theme-row .seg-btn[data-theme-choice]'
+    )) {
+      btn.addEventListener('click', () => {
+        const theme = btn.dataset.themeChoice as ThemePreference | undefined;
+        if (!theme) return;
+        this.#syncSettingsUi(this.#settings.update({ theme }));
+      });
+    }
+
+    window
+      .matchMedia?.('(prefers-color-scheme: light)')
+      ?.addEventListener?.('change', () => {
+        if (this.#settings.get().theme === 'system') {
+          this.#applyTheme('system');
+        }
+      });
 
     for (const btn of document.querySelectorAll<HTMLButtonElement>(
       '.mode-card[data-mode]'

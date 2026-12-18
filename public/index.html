@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
-    <meta name="theme-color" content="#0d1117" />
+    <meta id="meta-theme-color" name="theme-color" content="#0d1117" />
     <meta
       name="description"
       content="Fast, peer-to-peer voice chat rooms powered by Lobby."
@@ -832,6 +832,22 @@
                 <select id="select-video-input" class="select">
                   <option value="">Default Camera</option>
                 </select>
+              </div>
+            </section>
+
+            <!-- Appearance -->
+            <section class="settings-section stack-sm">
+              <h3>Appearance</h3>
+              <div class="visibility-row theme-row" role="radiogroup" aria-label="Color theme">
+                <button type="button" class="seg-btn active" data-theme-choice="system">
+                  System
+                </button>
+                <button type="button" class="seg-btn" data-theme-choice="dark">
+                  Dark
+                </button>
+                <button type="button" class="seg-btn" data-theme-choice="light">
+                  Light
+                </button>
               </div>
             </section>
 

@@ -30,6 +30,7 @@ describe('SettingsStore & audio curves', () => {
     expect(store1.get()).toEqual(DEFAULT_SETTINGS);
 
     store1.update({
+      theme: 'light',
       mode: 'push-to-talk',
       pttKey: 'KeyV',
       vadThreshold: 0.04,
@@ -48,6 +49,7 @@ describe('SettingsStore & audio curves', () => {
 
     const store2 = new SettingsStore(storage);
     const loaded = store2.get();
+    expect(loaded.theme).toBe('light');
     expect(loaded.mode).toBe('push-to-talk');
     expect(loaded.pttKey).toBe('KeyV');
     expect(loaded.vadThreshold).toBe(0.04);
@@ -76,6 +78,7 @@ describe('SettingsStore & audio curves', () => {
     storage.setItem(
       'lobby-voice:settings:v1',
       JSON.stringify({
+        theme: 'neon',
         mode: 'invalid-mode',
         vadThreshold: 99,
         vadHoldMs: -50,
@@ -88,6 +91,7 @@ describe('SettingsStore & audio curves', () => {
 
     const store = new SettingsStore(storage);
     const s = store.get();
+    expect(s.theme).toBe('system');
     expect(s.mode).toBe('voice-activity');
     expect(s.vadThreshold).toBeLessThanOrEqual(0.35);
     expect(s.vadHoldMs).toBe(50);
