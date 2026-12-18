@@ -1,0 +1,1747 @@
+import {
+  addFriendByInput,
+  closeRoomById,
+  fetchFriends,
+  getLobbyGlobal,
+  LOBBY_SERVER_URL,
+  removeFriendById,
+  type AuthTokenResponse,
+  type FriendEntry,
+  type LobbyClientLike,
+  type LobbyRoomLike,
+  type RoomConnectionEvent,
+  type RoomSummary,
+  type RoomVisibility,
+  type VoicePeerState,
+  type VoiceTransmissionMode,
+} from './lobby-types.ts';
+import { MicSelfTest, VadGateEvaluator, type VadSampleResult } from './self-test.ts';
+import {
+  formatKeyCode,
+  getPeerStorageKey,
+  meterPercentToRms,
+  rmsToMeterPercent,
+  SettingsStore,
+  type VoiceAppSettings,
+} from './settings.ts';
+import {
+  buildInviteUrl,
+  formatVolumePercent,
+  getAvatarHue,
+  getInitials,
+  getRoomCodeFromUrl,
+  isEditableElement,
+  setRoomCodeInUrl,
+  sortParticipantsStable,
+} from './utils.ts';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) {
+    throw new Error(`Missing required DOM element: #${id}`);
+  }
+  return node as T;
+}
+
+class VoiceApp {
+  #settings = new SettingsStore();
+  #selfTest = new MicSelfTest();
+  #roomMeterEvaluator = new VadGateEvaluator();
+
+  #client: LobbyClientLike | null = null;
+  #auth: AuthTokenResponse | null = null;
+  #activeRoom: LobbyRoomLike | null = null;
+  #rooms: RoomSummary[] = [];
+  #friends: FriendEntry[] = [];
+  #participants: VoicePeerState[] = [];
+  #unsubRoom: Array<() => void> = [];
+  #appliedPeerAudioKeys: Set<string> = new Set();
+
+  #selectedVisibility: RoomVisibility = 'friends';
+  #selectedPeerClientId: string | null = null;
+  #selfTestLoopback: boolean = false;
+  #bindingPttKey: boolean = false;
+  #receiveOnlyMode: boolean = false;
+  #deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+
+  constructor() {
+    this.#selectedVisibility = this.#settings.get().defaultVisibility;
+    this.#roomMeterEvaluator.setConfig({
+      threshold: this.#settings.get().vadThreshold,
+      holdMs: this.#settings.get().vadHoldMs,
+    });
+  }
+
+  async init(): Promise<void> {
+    this.#bindEvents();
+    this.#syncSettingsUi(this.#settings.get());
+    this.#syncVisibilityButtons();
+    this.#updateAuthInviteBanner();
+    this.#registerServiceWorker();
+
+    try {
+      const lobby = getLobbyGlobal();
+      this.#client = new lobby.LobbyClient({
+        serverUrl: LOBBY_SERVER_URL,
+        persistSession: true,
+        logLevel: 'warn',
+      });
+    } catch (err) {
+      this.#showAuthError(
+        err instanceof Error ? err.message : 'Failed to initialize Lobby SDK.'
+      );
+      this.#showView('auth');
+      return;
+    }
+
+    // 1. Handle OAuth redirect callback if returning from Lobby sign-in.
+    try {
+      const callbackAuth = await this.#client.handleRedirectCallback();
+      if (callbackAuth) {
+        await this.#onSignedIn(callbackAuth);
+        return;
+      }
+    } catch (err) {
+      this.#showAuthError(
+        err instanceof Error ? err.message : 'Sign-in failed.'
+      );
+      this.#showView('auth');
+      return;
+    }
+
+    // 2. Restore persisted session if still valid.
+    try {
+      const restored = await this.#client.restoreSession();
+      if (restored) {
+        await this.#onSignedIn(restored);
+        return;
+      }
+    } catch {
+      // Ignore restore errors and show sign-in view.
+    }
+
+    this.#showView('auth');
+  }
+
+  // ---------------- View & Modal Navigation ----------------
+
+  #showView(view: 'auth' | 'lobby' | 'room'): void {
+    el('auth-view').classList.toggle('hidden', view !== 'auth');
+    el('lobby-view').classList.toggle('hidden', view !== 'lobby');
+    el('room-view').classList.toggle('hidden', view !== 'room');
+  }
+
+  #setLobbyTab(tab: 'rooms' | 'friends'): void {
+    el('tab-rooms').classList.toggle('active', tab === 'rooms');
+    el('tab-friends').classList.toggle('active', tab === 'friends');
+    el('panel-rooms').classList.toggle('active', tab === 'rooms');
+    el('panel-friends').classList.toggle('active', tab === 'friends');
+  }
+
+  #openSettingsModal(): void {
+    this.#syncSettingsUi(this.#settings.get());
+    this.#syncSelfTestControls();
+    el('settings-modal').classList.remove('hidden');
+  }
+
+  #closeSettingsModal(): void {
+    this.#bindingPttKey = false;
+    this.#selfTest.stop();
+    this.#syncSelfTestControls();
+    el('settings-modal').classList.add('hidden');
+  }
+
+  #openInviteModal(): void {
+    if (!this.#activeRoom) return;
+    const room = this.#activeRoom.room;
+    const code = room.code || '';
+    el('invite-code-value').textContent = code || '—';
+
+    const visNote = el('invite-visibility-note');
+    if (room.visibility === 'friends') {
+      visNote.textContent = 'Friends auto-allowed';
+      visNote.className = 'tag tag-friends';
+    } else if (room.visibility === 'public') {
+      visNote.textContent = 'Public room';
+      visNote.className = 'tag tag-public';
+    } else {
+      visNote.textContent = 'Link / code required';
+      visNote.className = 'tag tag-private';
+    }
+
+    const canNativeShare = typeof navigator.share === 'function';
+    el('btn-native-share').classList.toggle('hidden', !canNativeShare);
+
+    this.#renderInviteFriendsList();
+    el('invite-modal').classList.remove('hidden');
+    void this.#refreshFriends();
+  }
+
+  #closeInviteModal(): void {
+    el('invite-modal').classList.add('hidden');
+  }
+
+  #openPeerModal(clientId: string): void {
+    const peer = this.#participants.find((p) => p.clientId === clientId);
+    if (!peer) return;
+    this.#selectedPeerClientId = clientId;
+    this.#renderPeerModal(peer);
+    el('peer-modal').classList.remove('hidden');
+  }
+
+  #closePeerModal(): void {
+    this.#selectedPeerClientId = null;
+    el('peer-modal').classList.add('hidden');
+  }
+
+  // ---------------- Feedback Helpers ----------------
+
+  #toast(message: string, isError: boolean = false): void {
+    const container = el('toast-container');
+    const toast = document.createElement('div');
+    toast.className = isError ? 'toast toast-error' : 'toast';
+    toast.textContent = message;
+    container.appendChild(toast);
+    window.setTimeout(() => {
+      toast.remove();
+    }, 2800);
+  }
+
+  #showAuthError(message: string): void {
+    const box = el('auth-error');
+    box.textContent = message;
+    box.classList.toggle('hidden', !message);
+  }
+
+  #showLobbyError(message: string): void {
+    const box = el('lobby-error');
+    box.textContent = message;
+    box.classList.toggle('hidden', !message);
+  }
+
+  #showRoomBanner(message: string): void {
+    const box = el('room-banner');
+    box.textContent = message;
+    box.classList.toggle('hidden', !message);
+  }
+
+  #updateAuthInviteBanner(): void {
+    const code = getRoomCodeFromUrl(window.location.href);
+    const banner = el('auth-invite-banner');
+    if (code) {
+      banner.textContent = `Invite detected for room ${code} — sign in to join automatically.`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.textContent = '';
+      banner.classList.add('hidden');
+    }
+  }
+
+  // ---------------- Auth Lifecycle ----------------
+
+  async #startSignIn(): Promise<void> {
+    if (!this.#client) return;
+    this.#showAuthError('');
+    try {
+      await this.#client.startRedirectAuth({
+        scopes: ['profile', 'rooms', 'friends'],
+      });
+    } catch (err) {
+      this.#showAuthError(
+        err instanceof Error ? err.message : 'Unable to start Lobby sign-in.'
+      );
+    }
+  }
+
+  async #onSignedIn(auth: AuthTokenResponse): Promise<void> {
+    this.#auth = auth;
+    this.#showAuthError('');
+    this.#showLobbyError('');
+    el('user-pill').textContent = `${auth.user.alias} (@${auth.user.username})`;
+    this.#showView('lobby');
+
+    const hasFriendsWrite =
+      Array.isArray(auth.scopes) && auth.scopes.includes('friends');
+    el('friends-scope-banner').classList.toggle('hidden', hasFriendsWrite);
+
+    void this.#refreshFriends();
+
+    const inviteCode = getRoomCodeFromUrl(window.location.href);
+    if (inviteCode) {
+      await this.#enterRoom({ code: inviteCode });
+      if (this.#activeRoom) return;
+    }
+
+    await this.#refreshRooms();
+  }
+
+  async #handleLogout(): Promise<void> {
+    if (this.#activeRoom) {
+      await this.#leaveActiveRoom();
+    }
+    setRoomCodeInUrl(null);
+    if (this.#client) {
+      await this.#client.logout();
+    }
+    this.#auth = null;
+    this.#rooms = [];
+    this.#friends = [];
+    this.#updateAuthInviteBanner();
+    this.#showView('auth');
+  }
+
+  // ---------------- Rooms & Friends Data ----------------
+
+  async #refreshRooms(): Promise<void> {
+    if (!this.#client) return;
+    try {
+      this.#showLobbyError('');
+      this.#rooms = await this.#client.listRooms();
+      this.#renderRoomList();
+    } catch (err) {
+      this.#showLobbyError(
+        err instanceof Error ? err.message : 'Failed to load rooms.'
+      );
+    }
+  }
+
+  async #refreshFriends(): Promise<void> {
+    if (!this.#client || !this.#auth) return;
+    try {
+      this.#friends = await fetchFriends(this.#client);
+      el('friends-count-badge').textContent = String(this.#friends.length);
+      this.#renderFriendsList();
+      if (!el('invite-modal').classList.contains('hidden')) {
+        this.#renderInviteFriendsList();
+      }
+      if (this.#selectedPeerClientId) {
+        const peer = this.#participants.find(
+          (p) => p.clientId === this.#selectedPeerClientId
+        );
+        if (peer) this.#renderPeerModal(peer);
+      }
+    } catch {
+      // If session lacks friends:read or offline, keep quiet until user acts.
+    }
+  }
+
+  async #addFriend(rawUsername: string): Promise<boolean> {
+    if (!this.#client) return false;
+    const username = rawUsername.trim().replace(/^@+/, '');
+    if (!username) return false;
+    try {
+      const friend = await addFriendByInput(this.#client, { username });
+      this.#toast(`Added ${friend.alias} (@${friend.username})`);
+      await this.#refreshFriends();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to add friend.';
+      if (/scope|first-party|403/i.test(msg)) {
+        el('friends-scope-banner').classList.remove('hidden');
+      }
+      this.#toast(msg, true);
+      return false;
+    }
+  }
+
+  async #addFriendByUserId(userId: number, label: string): Promise<boolean> {
+    if (!this.#client) return false;
+    try {
+      await addFriendByInput(this.#client, { userId });
+      this.#toast(`Added ${label} to friends`);
+      await this.#refreshFriends();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to add friend.';
+      this.#toast(msg, true);
+      return false;
+    }
+  }
+
+  async #removeFriend(userId: number, label: string): Promise<void> {
+    if (!this.#client) return;
+    try {
+      await removeFriendById(this.#client, userId);
+      this.#toast(`Removed ${label}`);
+      await this.#refreshFriends();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to remove friend.';
+      this.#toast(msg, true);
+    }
+  }
+
+  #isFriend(userId?: number): boolean {
+    if (typeof userId !== 'number') return false;
+    return this.#friends.some((f) => f.user_id === userId);
+  }
+
+  // ---------------- Lobby Rendering ----------------
+
+  #renderRoomList(): void {
+    const list = el('room-list');
+    list.innerHTML = '';
+
+    if (this.#rooms.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'empty-state';
+      empty.textContent = 'No open voice rooms yet — create one above!';
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const room of this.#rooms) {
+      const li = document.createElement('li');
+      li.className = 'list-row';
+
+      const main = document.createElement('div');
+      main.className = 'list-row-main';
+
+      const text = document.createElement('div');
+      text.className = 'list-row-text';
+
+      const title = document.createElement('div');
+      title.className = 'list-row-title';
+      title.textContent = room.name;
+
+      const sub = document.createElement('div');
+      sub.className = 'list-row-sub';
+
+      const visTag = document.createElement('span');
+      visTag.className = `tag tag-${room.visibility}`;
+      visTag.textContent =
+        room.visibility === 'private'
+          ? 'Invite Only'
+          : room.visibility === 'friends'
+            ? 'Friends'
+            : 'Public';
+      sub.appendChild(visTag);
+
+      const activeCount = room.active_players ?? 0;
+      const countSpan = document.createElement('span');
+      countSpan.textContent =
+        activeCount === 1 ? '1 online' : `${activeCount} online`;
+      sub.appendChild(countSpan);
+
+      if (room.code) {
+        const codeSpan = document.createElement('span');
+        codeSpan.className = 'mono-value';
+        codeSpan.textContent = room.code;
+        sub.appendChild(codeSpan);
+      }
+
+      text.append(title, sub);
+      main.appendChild(text);
+
+      const actions = document.createElement('div');
+      actions.className = 'list-row-actions';
+
+      if (this.#auth && room.creator_user_id === this.#auth.user.id) {
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'btn btn-ghost btn-xs';
+        closeBtn.textContent = 'Close';
+        closeBtn.addEventListener('click', async () => {
+          if (!this.#client) return;
+          try {
+            await closeRoomById(this.#client, room.id);
+            this.#toast(`Closed "${room.name}"`);
+            await this.#refreshRooms();
+          } catch (err) {
+            this.#toast(
+              err instanceof Error ? err.message : 'Failed to close room.',
+              true
+            );
+          }
+        });
+        actions.appendChild(closeBtn);
+      }
+
+      const joinBtn = document.createElement('button');
+      joinBtn.type = 'button';
+      joinBtn.className = 'btn btn-primary btn-sm';
+      joinBtn.textContent = 'Join';
+      joinBtn.addEventListener('click', () => {
+        void this.#enterRoom({ roomId: room.id });
+      });
+      actions.appendChild(joinBtn);
+
+      li.append(main, actions);
+      list.appendChild(li);
+    }
+  }
+
+  #renderFriendsList(): void {
+    const list = el('friends-list');
+    list.innerHTML = '';
+
+    if (this.#friends.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'empty-state';
+      empty.textContent =
+        'No friends yet. Add someone by their @username above.';
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const friend of this.#friends) {
+      const li = document.createElement('li');
+      li.className = 'list-row';
+
+      const main = document.createElement('div');
+      main.className = 'list-row-main';
+
+      const avatar = this.#createAvatarEl(
+        friend.alias || friend.username,
+        `u:${friend.user_id}`,
+        true
+      );
+      const text = document.createElement('div');
+      text.className = 'list-row-text';
+
+      const title = document.createElement('div');
+      title.className = 'list-row-title';
+      title.textContent = friend.alias;
+
+      const sub = document.createElement('div');
+      sub.className = 'list-row-sub';
+      sub.textContent = `@${friend.username}`;
+
+      text.append(title, sub);
+      main.append(avatar, text);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'btn btn-ghost btn-xs';
+      removeBtn.textContent = 'Remove';
+      removeBtn.addEventListener('click', () => {
+        void this.#removeFriend(friend.user_id, friend.alias);
+      });
+
+      li.append(main, removeBtn);
+      list.appendChild(li);
+    }
+  }
+
+  #renderInviteFriendsList(): void {
+    const list = el('invite-friends-list');
+    list.innerHTML = '';
+
+    if (this.#friends.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'empty-state';
+      empty.textContent =
+        'Add friends above so they can see your Friends rooms automatically.';
+      list.appendChild(empty);
+      return;
+    }
+
+    const room = this.#activeRoom?.room;
+    for (const friend of this.#friends) {
+      const li = document.createElement('li');
+      li.className = 'list-row';
+
+      const main = document.createElement('div');
+      main.className = 'list-row-main';
+
+      const avatar = this.#createAvatarEl(
+        friend.alias || friend.username,
+        `u:${friend.user_id}`,
+        true
+      );
+      const text = document.createElement('div');
+      text.className = 'list-row-text';
+
+      const title = document.createElement('div');
+      title.className = 'list-row-title';
+      title.textContent = friend.alias;
+
+      const sub = document.createElement('div');
+      sub.className = 'list-row-sub';
+      const inRoom = this.#participants.some((p) => p.userId === friend.user_id);
+      sub.textContent = inRoom
+        ? `@${friend.username} · In this room`
+        : room?.visibility === 'friends'
+          ? `@${friend.username} · Can join from room list`
+          : `@${friend.username}`;
+
+      text.append(title, sub);
+      main.append(avatar, text);
+
+      const actionBtn = document.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = inRoom
+        ? 'btn btn-ghost btn-xs'
+        : 'btn btn-secondary btn-xs';
+      actionBtn.disabled = inRoom;
+      actionBtn.textContent = inRoom ? 'Joined' : 'Share Invite';
+      actionBtn.addEventListener('click', () => {
+        void this.#shareRoomInvite(friend.alias);
+      });
+
+      li.append(main, actionBtn);
+      list.appendChild(li);
+    }
+  }
+
+  // ---------------- Room Lifecycle ----------------
+
+  async #createAndJoinRoom(): Promise<void> {
+    if (!this.#client) return;
+    const input = el<HTMLInputElement>('room-name-input');
+    const name = input.value.trim();
+    if (!name) return;
+
+    const btn = el<HTMLButtonElement>('btn-create-room');
+    btn.disabled = true;
+    try {
+      this.#showLobbyError('');
+      this.#settings.update({ defaultVisibility: this.#selectedVisibility });
+      const created = await this.#client.createRoom({
+        name,
+        visibility: this.#selectedVisibility,
+        persistenceMode: 'p2p_only',
+      });
+      input.value = '';
+      await this.#enterRoom({ roomId: created.id });
+    } catch (err) {
+      this.#showLobbyError(
+        err instanceof Error ? err.message : 'Failed to create room.'
+      );
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async #enterRoom(options: { roomId?: number; code?: string }): Promise<void> {
+    if (!this.#client) return;
+    if (this.#activeRoom) {
+      await this.#leaveActiveRoom();
+    }
+
+    try {
+      this.#showLobbyError('');
+      const room = await this.#client.joinRoom(options);
+      this.#activeRoom = room;
+      this.#appliedPeerAudioKeys.clear();
+      this.#receiveOnlyMode = false;
+
+      if (room.room.code) {
+        setRoomCodeInUrl(room.room.code);
+      }
+
+      el('room-title').textContent = room.room.name;
+      this.#showRoomBanner('');
+      this.#updateRoomConnectionStatus({
+        status: room.connectionStatus,
+        broadcasterClientId: null,
+        epoch: room.epoch,
+        attempt: 0,
+      });
+
+      this.#unsubRoom = [
+        room.onConnectionChange((event) => {
+          this.#updateRoomConnectionStatus(event);
+        }),
+        room.onPeerPingUpdate(() => {
+          this.#renderSpeakerGrid();
+        }),
+        room.onLeave(() => {
+          if (this.#activeRoom === room) {
+            this.#cleanupRoomState();
+            this.#showView('lobby');
+            void this.#refreshRooms();
+          }
+        }),
+        room.voice.on('statechange', () => {
+          this.#syncRoomDock();
+          this.#renderSpeakerGrid();
+        }),
+        room.voice.on('level', (level, speaking) => {
+          this.#handleRoomMicLevel(level, speaking);
+        }),
+        room.voice.on('participants', (participants) => {
+          this.#participants = sortParticipantsStable(participants);
+          this.#applyStoredPeerAudio(this.#participants);
+          this.#renderSpeakerGrid();
+          if (this.#selectedPeerClientId) {
+            const selected = this.#participants.find(
+              (p) => p.clientId === this.#selectedPeerClientId
+            );
+            if (selected) {
+              this.#renderPeerModal(selected);
+            } else {
+              this.#closePeerModal();
+            }
+          }
+          if (!el('invite-modal').classList.contains('hidden')) {
+            this.#renderInviteFriendsList();
+          }
+        }),
+      ];
+
+      this.#participants = sortParticipantsStable(room.voice.getParticipants());
+      this.#applyStoredPeerAudio(this.#participants);
+      this.#showView('room');
+      this.#syncRoomDock();
+      this.#renderSpeakerGrid();
+
+      // Auto-connect voice audio on room entry.
+      await this.#connectVoiceInRoom(false);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to join room.';
+      this.#showLobbyError(msg);
+      this.#toast(msg, true);
+      if (options.code) {
+        setRoomCodeInUrl(null);
+      }
+    }
+  }
+
+  async #connectVoiceInRoom(receiveOnly: boolean): Promise<void> {
+    const room = this.#activeRoom;
+    if (!room) return;
+    const s = this.#settings.get();
+
+    // Stop standalone mic test before opening the room's voice stream.
+    if (this.#selfTest.running) {
+      this.#selfTest.stop();
+      this.#syncSelfTestControls();
+    }
+
+    try {
+      this.#showRoomBanner('');
+      this.#receiveOnlyMode = receiveOnly;
+      await room.voice.connect({
+        mode: s.mode,
+        muted: s.muted,
+        receiveOnly,
+        vadThreshold: s.vadThreshold,
+        vadHoldMs: s.vadHoldMs,
+        masterVolume: s.masterVolume,
+        audioConstraints: receiveOnly
+          ? undefined
+          : {
+              echoCancellation: s.echoCancellation,
+              noiseSuppression: s.noiseSuppression,
+              autoGainControl: s.autoGainControl,
+            },
+      });
+      this.#applyStoredPeerAudio(room.voice.getParticipants());
+      this.#syncRoomDock();
+      this.#renderSpeakerGrid();
+    } catch (err) {
+      if (!receiveOnly) {
+        // Fallback cleanly to listen-only so the user can still hear friends.
+        const msg =
+          err instanceof Error ? err.message : 'Microphone unavailable.';
+        this.#showRoomBanner(
+          `Mic unavailable (${msg}). Joined in listen-only mode — tap Audio to retry.`
+        );
+        try {
+          await this.#connectVoiceInRoom(true);
+        } catch {
+          // Leave disconnected if even receive-only fails.
+        }
+      } else {
+        this.#showRoomBanner(
+          err instanceof Error ? err.message : 'Failed to connect voice.'
+        );
+      }
+    }
+  }
+
+  async #leaveActiveRoom(): Promise<void> {
+    const room = this.#activeRoom;
+    this.#cleanupRoomState();
+    setRoomCodeInUrl(null);
+    if (room) {
+      try {
+        await room.leave();
+      } catch {
+        // Ignore leave errors.
+      }
+    }
+    this.#showView('lobby');
+    await this.#refreshRooms();
+  }
+
+  #cleanupRoomState(): void {
+    for (const unsub of this.#unsubRoom) {
+      unsub();
+    }
+    this.#unsubRoom = [];
+    this.#activeRoom = null;
+    this.#participants = [];
+    this.#appliedPeerAudioKeys.clear();
+    this.#receiveOnlyMode = false;
+    this.#closePeerModal();
+    this.#closeInviteModal();
+  }
+
+  #applyStoredPeerAudio(participants: readonly VoicePeerState[]): void {
+    const room = this.#activeRoom;
+    if (!room) return;
+    for (const peer of participants) {
+      if (this.#appliedPeerAudioKeys.has(peer.clientId)) continue;
+      this.#appliedPeerAudioKeys.add(peer.clientId);
+      const stored = this.#settings.getPeerAudio(getPeerStorageKey(peer));
+      if (stored.volume !== 1 || stored.muted) {
+        room.voice.setPeerAudio(peer.clientId, {
+          volume: stored.volume,
+          muted: stored.muted,
+        });
+      }
+    }
+  }
+
+  // ---------------- Room UI Rendering ----------------
+
+  #updateRoomConnectionStatus(event: RoomConnectionEvent): void {
+    const dot = el('room-status-dot');
+    const text = el('room-status-text');
+    dot.className = 'status-dot';
+    if (event.status === 'connected') {
+      dot.classList.add('status-connected');
+      text.textContent = 'P2P Connected';
+    } else if (event.status === 'reconnecting') {
+      dot.classList.add('status-reconnecting');
+      text.textContent =
+        event.attempt > 1
+          ? `Reconnecting (${event.attempt})…`
+          : 'Reconnecting…';
+    } else {
+      dot.classList.add('status-disconnected');
+      text.textContent = 'Disconnected';
+    }
+  }
+
+  #createAvatarEl(
+    name: string,
+    seed: string,
+    small: boolean = false
+  ): HTMLDivElement {
+    const avatar = document.createElement('div');
+    avatar.className = small ? 'avatar avatar-sm' : 'avatar';
+    const hue = getAvatarHue(seed);
+    avatar.style.background = `linear-gradient(135deg, hsl(${hue}, 68%, 48%), hsl(${(hue + 38) % 360}, 68%, 38%))`;
+    avatar.textContent = getInitials(name);
+    return avatar;
+  }
+
+  #renderSpeakerGrid(): void {
+    const room = this.#activeRoom;
+    if (!room || !this.#auth) return;
+
+    const grid = el('speaker-grid');
+    grid.innerHTML = '';
+
+    const totalCount = 1 + this.#participants.length;
+    el('room-count-text').textContent =
+      totalCount === 1 ? '1 in room' : `${totalCount} in room`;
+
+    // 1. Local user tile
+    const localTile = document.createElement('div');
+    const localSpeaking = room.voice.connected && room.voice.isSpeaking;
+    const localMuted = !room.voice.connected || room.voice.muted || this.#receiveOnlyMode;
+    localTile.className = `speaker-tile${localSpeaking ? ' speaking' : ''}`;
+    localTile.setAttribute('role', 'listitem');
+
+    const localAvatarWrap = document.createElement('div');
+    localAvatarWrap.className = 'avatar-wrap';
+    localAvatarWrap.appendChild(
+      this.#createAvatarEl(this.#auth.user.alias, `u:${this.#auth.user.id}`)
+    );
+    if (localSpeaking) {
+      localAvatarWrap.appendChild(this.#createSpeakingBars());
+    } else if (localMuted) {
+      const badge = document.createElement('span');
+      badge.className = 'tile-mute-badge';
+      badge.textContent = '🔇';
+      badge.title = this.#receiveOnlyMode ? 'Listen only' : 'Muted';
+      localAvatarWrap.appendChild(badge);
+    }
+
+    const localName = document.createElement('div');
+    localName.className = 'speaker-name';
+    localName.textContent = `${this.#auth.user.alias} (You)`;
+
+    const localBadges = document.createElement('div');
+    localBadges.className = 'speaker-badges';
+    const localPill = document.createElement('span');
+    if (!room.voice.connected) {
+      localPill.className = 'mini-pill';
+      localPill.textContent = 'Audio Off';
+    } else if (this.#receiveOnlyMode) {
+      localPill.className = 'mini-pill';
+      localPill.textContent = 'Listening';
+    } else if (room.voice.muted) {
+      localPill.className = 'mini-pill mini-pill-danger';
+      localPill.textContent = 'Muted';
+    } else if (localSpeaking) {
+      localPill.className = 'mini-pill mini-pill-speaking';
+      localPill.textContent = 'Speaking';
+    } else {
+      localPill.className = 'mini-pill mini-pill-accent';
+      localPill.textContent =
+        room.voice.mode === 'push-to-talk'
+          ? `PTT (${formatKeyCode(this.#settings.get().pttKey)})`
+          : room.voice.mode === 'open'
+            ? 'Open Mic'
+            : 'VAD Ready';
+    }
+    localBadges.appendChild(localPill);
+
+    localTile.append(localAvatarWrap, localName, localBadges);
+    grid.appendChild(localTile);
+
+    // 2. Remote peer tiles
+    for (const peer of this.#participants) {
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      const isSpeaking = peer.voiceJoined && peer.speaking && !peer.muted;
+      tile.className = `speaker-tile selectable${isSpeaking ? ' speaking' : ''}${peer.muted ? ' locally-muted' : ''}`;
+      tile.setAttribute('role', 'listitem');
+      tile.setAttribute(
+        'aria-label',
+        `${peer.alias || peer.username || 'Peer'}, volume ${formatVolumePercent(peer.volume)}`
+      );
+      tile.addEventListener('click', () => {
+        this.#openPeerModal(peer.clientId);
+      });
+
+      const avatarWrap = document.createElement('div');
+      avatarWrap.className = 'avatar-wrap';
+      avatarWrap.appendChild(
+        this.#createAvatarEl(
+          peer.alias || peer.username || peer.clientId,
+          getPeerStorageKey(peer)
+        )
+      );
+
+      if (isSpeaking) {
+        avatarWrap.appendChild(this.#createSpeakingBars());
+      } else if (peer.muted || peer.remoteMuted) {
+        const badge = document.createElement('span');
+        badge.className = 'tile-mute-badge';
+        badge.textContent = '🔇';
+        badge.title = peer.muted ? 'Muted by you' : 'Peer muted mic';
+        avatarWrap.appendChild(badge);
+      }
+
+      const nameEl = document.createElement('div');
+      nameEl.className = 'speaker-name';
+      nameEl.textContent = peer.alias || peer.username || 'Participant';
+
+      const badges = document.createElement('div');
+      badges.className = 'speaker-badges';
+
+      if (peer.muted) {
+        const p = document.createElement('span');
+        p.className = 'mini-pill mini-pill-danger';
+        p.textContent = 'Muted by you';
+        badges.appendChild(p);
+      } else if (!peer.voiceJoined) {
+        const p = document.createElement('span');
+        p.className = 'mini-pill';
+        p.textContent = 'No audio';
+        badges.appendChild(p);
+      } else if (!peer.connected) {
+        const p = document.createElement('span');
+        p.className = 'mini-pill';
+        p.textContent = 'Connecting…';
+        badges.appendChild(p);
+      } else if (peer.remoteMuted) {
+        const p = document.createElement('span');
+        p.className = 'mini-pill';
+        p.textContent = 'Mic muted';
+        badges.appendChild(p);
+      } else if (isSpeaking) {
+        const p = document.createElement('span');
+        p.className = 'mini-pill mini-pill-speaking';
+        p.textContent = 'Speaking';
+        badges.appendChild(p);
+      }
+
+      if (!peer.muted && Math.round(peer.volume * 100) !== 100) {
+        const vol = document.createElement('span');
+        vol.className = 'mini-pill mini-pill-accent';
+        vol.textContent = `Vol ${formatVolumePercent(peer.volume)}`;
+        badges.appendChild(vol);
+      }
+
+      const rtt = room.peerPings[peer.clientId];
+      if (typeof rtt === 'number') {
+        const ping = document.createElement('span');
+        ping.className = 'mini-pill';
+        ping.textContent = `${rtt} ms`;
+        badges.appendChild(ping);
+      }
+
+      tile.append(avatarWrap, nameEl, badges);
+      grid.appendChild(tile);
+    }
+
+    el('stage-hint').textContent =
+      this.#participants.length === 0
+        ? 'You are the only one here — tap Invite to bring friends in.'
+        : 'Tap any participant to adjust their volume or add them as a friend.';
+  }
+
+  #createSpeakingBars(): HTMLSpanElement {
+    const span = document.createElement('span');
+    span.className = 'speaking-bars';
+    span.setAttribute('aria-hidden', 'true');
+    span.innerHTML = '<i></i><i></i><i></i>';
+    return span;
+  }
+
+  #syncRoomDock(): void {
+    const room = this.#activeRoom;
+    const settings = this.#settings.get();
+    const connected = Boolean(room?.voice.connected);
+    const muted = room ? room.voice.muted : settings.muted;
+    const mode = room ? room.voice.mode : settings.mode;
+    const pttActive = Boolean(room?.voice.pushToTalkActive);
+
+    // Voice toggle button
+    const voiceBtn = el('btn-voice-toggle');
+    voiceBtn.classList.toggle('is-connected', connected);
+    el('btn-voice-toggle-label').textContent = connected
+      ? this.#receiveOnlyMode
+        ? 'Retry Mic'
+        : 'Audio On'
+      : 'Join Audio';
+
+    // Mute button
+    const muteBtn = el('btn-mute');
+    muteBtn.classList.toggle('is-muted', muted);
+    muteBtn.setAttribute('aria-pressed', String(muted));
+    el('icon-mic-on').classList.toggle('hidden', muted);
+    el('icon-mic-off').classList.toggle('hidden', !muted);
+    el('btn-mute-label').textContent = muted ? 'Unmute' : 'Mute';
+
+    // Push-to-Talk button
+    const pttBtn = el('btn-ptt');
+    pttBtn.classList.toggle('hidden', mode !== 'push-to-talk');
+    pttBtn.classList.toggle('is-active', pttActive);
+    el('btn-ptt-label').textContent = pttActive
+      ? 'Talking…'
+      : `Hold (${formatKeyCode(settings.pttKey)})`;
+
+    // Mode & threshold marker
+    const threshPct = rmsToMeterPercent(settings.vadThreshold);
+    const dockThreshold = el('dock-meter-threshold');
+    dockThreshold.style.left = `${threshPct}%`;
+    dockThreshold.classList.toggle('hidden', mode !== 'voice-activity');
+
+    el('dock-mode-label').textContent =
+      mode === 'voice-activity'
+        ? 'Voice Activity'
+        : mode === 'push-to-talk'
+          ? `Push to Talk · ${formatKeyCode(settings.pttKey)}`
+          : 'Open Mic';
+
+    const speakingLabel = el('dock-speaking-label');
+    if (!connected) {
+      speakingLabel.textContent = 'Disconnected';
+      speakingLabel.classList.remove('live');
+      el('dock-meter-fill').style.width = '0%';
+      el('dock-meter-fill').classList.remove('gate-open');
+    } else if (muted || this.#receiveOnlyMode) {
+      speakingLabel.textContent = this.#receiveOnlyMode ? 'Listen Only' : 'Muted';
+      speakingLabel.classList.remove('live');
+    } else if (room?.voice.isSpeaking) {
+      speakingLabel.textContent = 'Transmitting';
+      speakingLabel.classList.add('live');
+    } else {
+      speakingLabel.textContent = 'Silent';
+      speakingLabel.classList.remove('live');
+    }
+  }
+
+  #handleRoomMicLevel(level: number, speaking: boolean): void {
+    const pct = rmsToMeterPercent(level);
+    const fill = el('dock-meter-fill');
+    fill.style.width = `${pct.toFixed(1)}%`;
+    fill.classList.toggle('gate-open', speaking);
+
+    const speakingLabel = el('dock-speaking-label');
+    if (this.#activeRoom?.voice.muted || this.#receiveOnlyMode) {
+      speakingLabel.textContent = this.#receiveOnlyMode ? 'Listen Only' : 'Muted';
+      speakingLabel.classList.remove('live');
+    } else if (speaking) {
+      speakingLabel.textContent = 'Transmitting';
+      speakingLabel.classList.add('live');
+    } else {
+      speakingLabel.textContent = 'Silent';
+      speakingLabel.classList.remove('live');
+    }
+
+    // Mirror live room mic level into the Settings self-test meter when Settings
+    // is open and the standalone loopback test isn't actively running!
+    if (
+      !this.#selfTest.running &&
+      !el('settings-modal').classList.contains('hidden')
+    ) {
+      const sample = this.#roomMeterEvaluator.evaluate(level, performance.now());
+      this.#renderSelfTestSample(sample, true);
+    }
+  }
+
+  #renderPeerModal(peer: VoicePeerState): void {
+    const name = peer.alias || peer.username || 'Participant';
+    const avatar = el('peer-sheet-avatar');
+    const hue = getAvatarHue(getPeerStorageKey(peer));
+    avatar.style.background = `linear-gradient(135deg, hsl(${hue}, 68%, 48%), hsl(${(hue + 38) % 360}, 68%, 38%))`;
+    avatar.textContent = getInitials(name);
+
+    el('peer-sheet-name').textContent = name;
+    const subParts: string[] = [];
+    if (peer.username) subParts.push(`@${peer.username}`);
+    if (peer.voiceJoined) {
+      subParts.push(peer.connected ? 'Voice connected' : 'Connecting voice…');
+    } else {
+      subParts.push('Not in voice');
+    }
+    const rtt = this.#activeRoom?.peerPings[peer.clientId];
+    if (typeof rtt === 'number') subParts.push(`${rtt} ms`);
+    el('peer-sheet-sub').textContent = subParts.join(' · ');
+
+    const pct = Math.round(peer.volume * 100);
+    el<HTMLInputElement>('peer-volume-slider').value = String(pct);
+    el('peer-volume-value').textContent = `${pct}%`;
+
+    const muteBtn = el('btn-peer-mute');
+    muteBtn.textContent = peer.muted ? 'Unmute User' : 'Mute User';
+    muteBtn.classList.toggle('btn-danger', peer.muted);
+    muteBtn.classList.toggle('btn-secondary', !peer.muted);
+
+    const friendBtn = el<HTMLButtonElement>('btn-peer-friend');
+    if (typeof peer.userId !== 'number') {
+      friendBtn.classList.add('hidden');
+    } else {
+      friendBtn.classList.remove('hidden');
+      const alreadyFriend = this.#isFriend(peer.userId);
+      friendBtn.textContent = alreadyFriend ? 'Remove Friend' : 'Add Friend';
+      friendBtn.classList.toggle('btn-secondary', alreadyFriend);
+      friendBtn.classList.toggle('btn-primary', !alreadyFriend);
+    }
+  }
+
+  // ---------------- Invite & Share Helpers ----------------
+
+  async #shareRoomInvite(friendName?: string): Promise<void> {
+    const code = this.#activeRoom?.room.code;
+    const roomName = this.#activeRoom?.room.name || 'Voice Room';
+    if (!code) {
+      this.#toast('This room has no invite code.', true);
+      return;
+    }
+    const inviteUrl = buildInviteUrl(window.location.href, code);
+    const shareText = friendName
+      ? `Hey ${friendName}, join my voice room "${roomName}": ${inviteUrl}`
+      : `Join my voice room "${roomName}" (code ${code})`;
+
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `Voice — ${roomName}`,
+          text: shareText,
+          url: inviteUrl,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+      }
+    }
+
+    await this.#copyToClipboard(
+      inviteUrl,
+      friendName
+        ? `Invite link copied for ${friendName}`
+        : 'Invite link copied!'
+    );
+  }
+
+  async #copyToClipboard(text: string, successMessage: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.#toast(successMessage);
+    } catch {
+      this.#toast(text);
+    }
+  }
+
+  // ---------------- Settings & Self-Test ----------------
+
+  #syncSettingsUi(s: VoiceAppSettings): void {
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.mode-card[data-mode]'
+    )) {
+      btn.classList.toggle('active', btn.dataset.mode === s.mode);
+    }
+
+    el('ptt-key-row').classList.toggle('hidden', s.mode !== 'push-to-talk');
+    el('btn-bind-ptt-key').textContent = this.#bindingPttKey
+      ? 'Press any key…'
+      : formatKeyCode(s.pttKey);
+
+    const threshPct = Math.round(rmsToMeterPercent(s.vadThreshold));
+    el<HTMLInputElement>('vad-threshold-slider').value = String(threshPct);
+    el('vad-threshold-value').textContent = s.vadThreshold.toFixed(3);
+    el('selftest-meter-threshold').style.left = `${threshPct}%`;
+
+    el<HTMLInputElement>('vad-hold-slider').value = String(s.vadHoldMs);
+    el('vad-hold-value').textContent = `${s.vadHoldMs} ms`;
+
+    const masterPct = Math.round(s.masterVolume * 100);
+    el<HTMLInputElement>('master-volume-slider').value = String(masterPct);
+    el('master-volume-value').textContent = `${masterPct}%`;
+
+    el<HTMLInputElement>('toggle-echo').checked = s.echoCancellation;
+    el<HTMLInputElement>('toggle-noise').checked = s.noiseSuppression;
+    el<HTMLInputElement>('toggle-agc').checked = s.autoGainControl;
+
+    this.#roomMeterEvaluator.setConfig({
+      threshold: s.vadThreshold,
+      holdMs: s.vadHoldMs,
+    });
+    if (this.#selfTest.running) {
+      this.#selfTest.updateConfig({
+        threshold: s.vadThreshold,
+        holdMs: s.vadHoldMs,
+        masterVolume: s.masterVolume,
+      });
+    }
+
+    if (this.#activeRoom) {
+      this.#activeRoom.voice.setMode(s.mode);
+      this.#activeRoom.voice.setVadConfig({
+        threshold: s.vadThreshold,
+        holdMs: s.vadHoldMs,
+      });
+      this.#activeRoom.voice.setMasterVolume(s.masterVolume);
+      this.#syncRoomDock();
+      this.#renderSpeakerGrid();
+    }
+  }
+
+  #syncSelfTestControls(): void {
+    const running = this.#selfTest.running;
+    const toggleBtn = el('btn-selftest-toggle');
+    toggleBtn.textContent = running ? 'Stop Mic Test' : 'Start Mic Test';
+    toggleBtn.classList.toggle('btn-danger', running);
+    toggleBtn.classList.toggle('btn-primary', !running);
+
+    const lbBtn = el('btn-selftest-loopback');
+    lbBtn.textContent = this.#selfTestLoopback
+      ? 'Hear Myself: On'
+      : 'Hear Myself: Off';
+    lbBtn.setAttribute('aria-pressed', String(this.#selfTestLoopback));
+    lbBtn.classList.toggle('btn-primary', this.#selfTestLoopback);
+    lbBtn.classList.toggle('btn-secondary', !this.#selfTestLoopback);
+
+    if (!running && !this.#activeRoom?.voice.connected) {
+      el('selftest-meter-fill').style.width = '0%';
+      el('selftest-meter-fill').classList.remove('gate-open');
+      el('selftest-meter-peak').classList.remove('visible');
+      el('selftest-rms-readout').textContent = 'Level: 0.000';
+      const pill = el('selftest-gate-pill');
+      pill.textContent = 'Idle';
+      pill.className = 'gate-pill gate-closed';
+    }
+  }
+
+  #renderSelfTestSample(sample: VadSampleResult, fromRoom: boolean): void {
+    const pct = rmsToMeterPercent(sample.rms);
+    const peakPct = rmsToMeterPercent(sample.peak);
+
+    const fill = el('selftest-meter-fill');
+    fill.style.width = `${pct.toFixed(1)}%`;
+    fill.classList.toggle('gate-open', sample.gateOpen);
+
+    const peak = el('selftest-meter-peak');
+    peak.style.left = `${peakPct.toFixed(1)}%`;
+    peak.classList.toggle('visible', sample.peak > 0.002);
+
+    el('selftest-rms-readout').textContent = `Level: ${sample.rms.toFixed(3)}`;
+
+    const pill = el('selftest-gate-pill');
+    if (sample.gateOpen) {
+      pill.textContent = fromRoom ? 'Live · Gate Open' : 'Gate Open';
+      pill.className = 'gate-pill gate-open';
+    } else {
+      pill.textContent = fromRoom ? 'Live · Silent' : 'Gate Closed';
+      pill.className = 'gate-pill gate-closed';
+    }
+  }
+
+  async #toggleSelfTest(): Promise<void> {
+    const errEl = el('selftest-error');
+    errEl.classList.add('hidden');
+    errEl.textContent = '';
+
+    if (this.#selfTest.running) {
+      this.#selfTest.stop();
+      this.#syncSelfTestControls();
+      return;
+    }
+
+    const s = this.#settings.get();
+    try {
+      await this.#selfTest.start({
+        threshold: s.vadThreshold,
+        holdMs: s.vadHoldMs,
+        loopback: this.#selfTestLoopback,
+        masterVolume: s.masterVolume,
+        audioConstraints: {
+          echoCancellation: s.echoCancellation,
+          noiseSuppression: s.noiseSuppression,
+          autoGainControl: s.autoGainControl,
+        },
+        onSample: (sample) => {
+          this.#renderSelfTestSample(sample, false);
+        },
+        onStop: () => {
+          this.#syncSelfTestControls();
+        },
+      });
+      this.#syncSelfTestControls();
+    } catch (err) {
+      errEl.textContent =
+        err instanceof Error ? err.message : 'Unable to access microphone.';
+      errEl.classList.remove('hidden');
+      this.#syncSelfTestControls();
+    }
+  }
+
+  #syncVisibilityButtons(): void {
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.visibility-row .seg-btn'
+    )) {
+      btn.classList.toggle(
+        'active',
+        btn.dataset.visibility === this.#selectedVisibility
+      );
+    }
+  }
+
+  // ---------------- PWA Install & Service Worker ----------------
+
+  #syncInstallButtons(): void {
+    const show = this.#deferredInstallPrompt !== null;
+    el('btn-install-auth').classList.toggle('hidden', !show);
+    el('btn-install-lobby').classList.toggle('hidden', !show);
+    el('btn-install-settings').classList.toggle('hidden', !show);
+  }
+
+  async #triggerInstallPrompt(): Promise<void> {
+    if (!this.#deferredInstallPrompt) return;
+    await this.#deferredInstallPrompt.prompt();
+    const choice = await this.#deferredInstallPrompt.userChoice;
+    if (choice.outcome === 'accepted') {
+      this.#deferredInstallPrompt = null;
+      this.#syncInstallButtons();
+    }
+  }
+
+  #registerServiceWorker(): void {
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js').catch(() => {
+          // Ignore SW registration failures on non-HTTPS dev origins.
+        });
+      });
+    }
+  }
+
+  // ---------------- DOM Event Wiring ----------------
+
+  #bindEvents(): void {
+    // PWA install prompt
+    window.addEventListener('beforeinstallprompt', (event) => {
+      event.preventDefault();
+      this.#deferredInstallPrompt = event as BeforeInstallPromptEvent;
+      this.#syncInstallButtons();
+    });
+    window.addEventListener('appinstalled', () => {
+      this.#deferredInstallPrompt = null;
+      this.#syncInstallButtons();
+      this.#toast('Voice app installed!');
+    });
+
+    for (const id of [
+      'btn-install-auth',
+      'btn-install-lobby',
+      'btn-install-settings',
+    ]) {
+      el(id).addEventListener('click', () => {
+        void this.#triggerInstallPrompt();
+      });
+    }
+
+    // Auth view
+    el('btn-sign-in').addEventListener('click', () => {
+      void this.#startSignIn();
+    });
+    el('btn-auth-settings').addEventListener('click', () => {
+      this.#openSettingsModal();
+    });
+
+    // Lobby topbar & tabs
+    el('btn-lobby-settings').addEventListener('click', () => {
+      this.#openSettingsModal();
+    });
+    el('btn-logout').addEventListener('click', () => {
+      void this.#handleLogout();
+    });
+    el('tab-rooms').addEventListener('click', () => {
+      this.#setLobbyTab('rooms');
+    });
+    el('tab-friends').addEventListener('click', () => {
+      this.#setLobbyTab('friends');
+    });
+
+    // Room creation & join
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.visibility-row .seg-btn'
+    )) {
+      btn.addEventListener('click', () => {
+        const vis = btn.dataset.visibility as RoomVisibility | undefined;
+        if (vis) {
+          this.#selectedVisibility = vis;
+          this.#syncVisibilityButtons();
+        }
+      });
+    }
+
+    el('create-room-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      void this.#createAndJoinRoom();
+    });
+
+    el('join-code-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = el<HTMLInputElement>('join-code-input');
+      const code = input.value.trim().toUpperCase();
+      if (!code) return;
+      input.value = '';
+      void this.#enterRoom({ code });
+    });
+
+    el('btn-refresh-rooms').addEventListener('click', () => {
+      void this.#refreshRooms();
+    });
+
+    // Friends panel
+    el('btn-refresh-friends').addEventListener('click', () => {
+      void this.#refreshFriends();
+    });
+    el('add-friend-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = el<HTMLInputElement>('add-friend-input');
+      if (await this.#addFriend(input.value)) {
+        input.value = '';
+      }
+    });
+    el('btn-reauth-friends').addEventListener('click', () => {
+      void this.#startSignIn();
+    });
+
+    // Active room controls
+    el('btn-leave-top').addEventListener('click', () => {
+      void this.#leaveActiveRoom();
+    });
+    el('btn-leave-dock').addEventListener('click', () => {
+      void this.#leaveActiveRoom();
+    });
+    el('btn-open-invite').addEventListener('click', () => {
+      this.#openInviteModal();
+    });
+    el('btn-room-settings').addEventListener('click', () => {
+      this.#openSettingsModal();
+    });
+
+    el('btn-voice-toggle').addEventListener('click', () => {
+      const room = this.#activeRoom;
+      if (!room) return;
+      if (room.voice.connected && !this.#receiveOnlyMode) {
+        room.voice.disconnect();
+        this.#syncRoomDock();
+        this.#renderSpeakerGrid();
+      } else {
+        if (room.voice.connected) {
+          room.voice.disconnect();
+        }
+        void this.#connectVoiceInRoom(false);
+      }
+    });
+
+    el('btn-mute').addEventListener('click', () => {
+      const nextMuted = !this.#settings.get().muted;
+      this.#settings.update({ muted: nextMuted });
+      this.#activeRoom?.voice.setMuted(nextMuted);
+      this.#syncRoomDock();
+      this.#renderSpeakerGrid();
+    });
+
+    // Push-to-Talk touch/mouse button
+    const pttBtn = el('btn-ptt');
+    const setPtt = (active: boolean) => {
+      if (!this.#activeRoom?.voice.connected) return;
+      if (this.#activeRoom.voice.mode !== 'push-to-talk') return;
+      this.#activeRoom.voice.setPushToTalkActive(active);
+      this.#syncRoomDock();
+    };
+    pttBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      pttBtn.setPointerCapture?.(e.pointerId);
+      setPtt(true);
+    });
+    pttBtn.addEventListener('pointerup', () => setPtt(false));
+    pttBtn.addEventListener('pointercancel', () => setPtt(false));
+    pttBtn.addEventListener('lostpointercapture', () => setPtt(false));
+
+    // Global keyboard: PTT hotkey + PTT key binding + Escape closes modals
+    window.addEventListener('keydown', (e) => {
+      if (this.#bindingPttKey) {
+        e.preventDefault();
+        if (e.code === 'Escape') {
+          this.#bindingPttKey = false;
+          this.#syncSettingsUi(this.#settings.get());
+          return;
+        }
+        this.#bindingPttKey = false;
+        this.#settings.update({ pttKey: e.code });
+        this.#syncSettingsUi(this.#settings.get());
+        return;
+      }
+
+      if (e.code === 'Escape') {
+        if (!el('peer-modal').classList.contains('hidden')) {
+          this.#closePeerModal();
+        } else if (!el('invite-modal').classList.contains('hidden')) {
+          this.#closeInviteModal();
+        } else if (!el('settings-modal').classList.contains('hidden')) {
+          this.#closeSettingsModal();
+        }
+        return;
+      }
+
+      if (
+        !e.repeat &&
+        this.#activeRoom?.voice.connected &&
+        this.#activeRoom.voice.mode === 'push-to-talk' &&
+        e.code === this.#settings.get().pttKey &&
+        !isEditableElement(e.target)
+      ) {
+        e.preventDefault();
+        setPtt(true);
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (
+        this.#activeRoom?.voice.connected &&
+        this.#activeRoom.voice.mode === 'push-to-talk' &&
+        e.code === this.#settings.get().pttKey
+      ) {
+        setPtt(false);
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      if (this.#activeRoom?.voice.pushToTalkActive) {
+        setPtt(false);
+      }
+    });
+
+    // Peer volume sheet
+    el('btn-close-peer-modal').addEventListener('click', () => {
+      this.#closePeerModal();
+    });
+    el('peer-modal').addEventListener('click', (e) => {
+      if (e.target === el('peer-modal')) this.#closePeerModal();
+    });
+
+    el<HTMLInputElement>('peer-volume-slider').addEventListener(
+      'input',
+      (e) => {
+        const clientId = this.#selectedPeerClientId;
+        const room = this.#activeRoom;
+        if (!clientId || !room) return;
+        const peer = this.#participants.find((p) => p.clientId === clientId);
+        if (!peer) return;
+        const pct = Number((e.target as HTMLInputElement).value);
+        const volume = pct / 100;
+        el('peer-volume-value').textContent = `${pct}%`;
+        this.#settings.setPeerAudio(getPeerStorageKey(peer), { volume });
+        room.voice.setPeerAudio(clientId, { volume });
+      }
+    );
+
+    el('btn-peer-mute').addEventListener('click', () => {
+      const clientId = this.#selectedPeerClientId;
+      const room = this.#activeRoom;
+      if (!clientId || !room) return;
+      const peer = this.#participants.find((p) => p.clientId === clientId);
+      if (!peer) return;
+      const muted = !peer.muted;
+      this.#settings.setPeerAudio(getPeerStorageKey(peer), { muted });
+      room.voice.setPeerAudio(clientId, { muted });
+    });
+
+    el('btn-peer-reset-vol').addEventListener('click', () => {
+      const clientId = this.#selectedPeerClientId;
+      const room = this.#activeRoom;
+      if (!clientId || !room) return;
+      const peer = this.#participants.find((p) => p.clientId === clientId);
+      if (!peer) return;
+      this.#settings.setPeerAudio(getPeerStorageKey(peer), {
+        volume: 1,
+        muted: false,
+      });
+      room.voice.setPeerAudio(clientId, { volume: 1, muted: false });
+    });
+
+    el('btn-peer-friend').addEventListener('click', async () => {
+      const clientId = this.#selectedPeerClientId;
+      if (!clientId) return;
+      const peer = this.#participants.find((p) => p.clientId === clientId);
+      if (!peer || typeof peer.userId !== 'number') return;
+      const label = peer.alias || peer.username || 'User';
+      if (this.#isFriend(peer.userId)) {
+        await this.#removeFriend(peer.userId, label);
+      } else {
+        await this.#addFriendByUserId(peer.userId, label);
+      }
+    });
+
+    el('btn-peer-reconnect').addEventListener('click', () => {
+      const clientId = this.#selectedPeerClientId;
+      if (!clientId || !this.#activeRoom) return;
+      this.#activeRoom.voice.reconnectPeer(clientId);
+      this.#toast('Reconnecting audio with peer…');
+    });
+
+    // Invite sheet
+    el('btn-close-invite').addEventListener('click', () => {
+      this.#closeInviteModal();
+    });
+    el('invite-modal').addEventListener('click', (e) => {
+      if (e.target === el('invite-modal')) this.#closeInviteModal();
+    });
+    el('btn-copy-code').addEventListener('click', () => {
+      const code = this.#activeRoom?.room.code;
+      if (code) void this.#copyToClipboard(code, `Copied room code ${code}`);
+    });
+    el('btn-copy-link').addEventListener('click', () => {
+      const code = this.#activeRoom?.room.code;
+      if (code) {
+        const url = buildInviteUrl(window.location.href, code);
+        void this.#copyToClipboard(url, 'Invite link copied!');
+      }
+    });
+    el('btn-native-share').addEventListener('click', () => {
+      void this.#shareRoomInvite();
+    });
+    el('invite-add-friend-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = el<HTMLInputElement>('invite-add-friend-input');
+      if (await this.#addFriend(input.value)) {
+        input.value = '';
+      }
+    });
+
+    // Settings modal
+    el('btn-close-settings').addEventListener('click', () => {
+      this.#closeSettingsModal();
+    });
+    el('settings-modal').addEventListener('click', (e) => {
+      if (e.target === el('settings-modal')) this.#closeSettingsModal();
+    });
+
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.mode-card[data-mode]'
+    )) {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.mode as VoiceTransmissionMode | undefined;
+        if (!mode) return;
+        this.#syncSettingsUi(this.#settings.update({ mode }));
+      });
+    }
+
+    el('btn-bind-ptt-key').addEventListener('click', () => {
+      this.#bindingPttKey = !this.#bindingPttKey;
+      this.#syncSettingsUi(this.#settings.get());
+    });
+
+    el('btn-selftest-toggle').addEventListener('click', () => {
+      void this.#toggleSelfTest();
+    });
+
+    el('btn-selftest-loopback').addEventListener('click', () => {
+      this.#selfTestLoopback = !this.#selfTestLoopback;
+      if (this.#selfTest.running) {
+        this.#selfTest.updateConfig({ loopback: this.#selfTestLoopback });
+      }
+      this.#syncSelfTestControls();
+    });
+
+    el<HTMLInputElement>('vad-threshold-slider').addEventListener(
+      'input',
+      (e) => {
+        const pct = Number((e.target as HTMLInputElement).value);
+        const vadThreshold = meterPercentToRms(pct);
+        this.#syncSettingsUi(this.#settings.update({ vadThreshold }));
+      }
+    );
+
+    el<HTMLInputElement>('vad-hold-slider').addEventListener('input', (e) => {
+      const vadHoldMs = Number((e.target as HTMLInputElement).value);
+      this.#syncSettingsUi(this.#settings.update({ vadHoldMs }));
+    });
+
+    el<HTMLInputElement>('master-volume-slider').addEventListener(
+      'input',
+      (e) => {
+        const pct = Number((e.target as HTMLInputElement).value);
+        this.#syncSettingsUi(
+          this.#settings.update({ masterVolume: pct / 100 })
+        );
+      }
+    );
+
+    const onProcessingChange = () => {
+      const updated = this.#settings.update({
+        echoCancellation: el<HTMLInputElement>('toggle-echo').checked,
+        noiseSuppression: el<HTMLInputElement>('toggle-noise').checked,
+        autoGainControl: el<HTMLInputElement>('toggle-agc').checked,
+      });
+      this.#syncSettingsUi(updated);
+      if (this.#activeRoom?.voice.connected) {
+        this.#toast('Audio processing updated (reconnect Audio to apply).');
+      }
+    };
+    el('toggle-echo').addEventListener('change', onProcessingChange);
+    el('toggle-noise').addEventListener('change', onProcessingChange);
+    el('toggle-agc').addEventListener('change', onProcessingChange);
+
+    el('btn-reset-settings').addEventListener('click', () => {
+      const reset = this.#settings.reset();
+      this.#selectedVisibility = reset.defaultVisibility;
+      this.#syncVisibilityButtons();
+      this.#syncSettingsUi(reset);
+      this.#toast('Settings reset to defaults.');
+    });
+  }
+}
+
+const app = new VoiceApp();
+void app.init();

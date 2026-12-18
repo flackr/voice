@@ -1,0 +1,728 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0d1117" />
+    <meta
+      name="description"
+      content="Fast, peer-to-peer voice chat rooms powered by Lobby."
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent"
+    />
+    <meta name="apple-mobile-web-app-title" content="Voice" />
+    <title>Voice — Peer-to-Peer Voice Chat</title>
+    <link rel="manifest" href="manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="icons/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="icons/icon-192.png" />
+    <link rel="stylesheet" href="css/style.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Toast notifications -->
+      <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+      <!-- 1. AUTH VIEW -->
+      <main id="auth-view" class="view auth-view">
+        <div class="auth-card">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 48 48" width="44" height="44" fill="none">
+              <rect
+                x="18"
+                y="7"
+                width="12"
+                height="20"
+                rx="6"
+                stroke="currentColor"
+                stroke-width="3"
+              />
+              <path
+                d="M11 23c0 7.18 5.82 13 13 13s13-5.82 13-13"
+                stroke="currentColor"
+                stroke-width="3"
+                stroke-linecap="round"
+              />
+              <path
+                d="M24 36v6M17 42h14"
+                stroke="currentColor"
+                stroke-width="3"
+                stroke-linecap="round"
+              />
+            </svg>
+          </div>
+          <h1 class="auth-title">Voice</h1>
+          <p class="auth-subtitle">
+            Low-latency peer-to-peer voice rooms with friends.
+          </p>
+
+          <div id="auth-invite-banner" class="banner banner-accent hidden"></div>
+          <div id="auth-error" class="banner banner-error hidden" role="alert"></div>
+
+          <button id="btn-sign-in" class="btn btn-primary btn-lg btn-block" type="button">
+            Continue with Lobby
+          </button>
+
+          <div class="auth-actions-row">
+            <button
+              id="btn-auth-settings"
+              class="btn btn-ghost btn-sm"
+              type="button"
+            >
+              Audio Settings &amp; Mic Test
+            </button>
+            <button
+              id="btn-install-auth"
+              class="btn btn-ghost btn-sm hidden"
+              type="button"
+            >
+              Install App
+            </button>
+          </div>
+
+          <p class="auth-footnote">
+            Connected to <span>lobby.serializer.ca</span> · P2P audio only
+          </p>
+        </div>
+      </main>
+
+      <!-- 2. LOBBY VIEW (ROOMS & FRIENDS) -->
+      <div id="lobby-view" class="view lobby-view hidden">
+        <header class="topbar">
+          <div class="topbar-left">
+            <div class="brand-chip">
+              <span class="brand-dot" aria-hidden="true"></span>
+              <span class="brand-name">Voice</span>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <span id="user-pill" class="user-pill" title="Signed in account"></span>
+            <button
+              id="btn-install-lobby"
+              class="icon-btn hidden"
+              type="button"
+              title="Install App"
+              aria-label="Install App"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12m0 0l-4-4m4 4l4-4" />
+                <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+              </svg>
+            </button>
+            <button
+              id="btn-lobby-settings"
+              class="icon-btn"
+              type="button"
+              title="Voice Settings"
+              aria-label="Voice Settings"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
+              </svg>
+            </button>
+            <button
+              id="btn-logout"
+              class="icon-btn"
+              type="button"
+              title="Sign Out"
+              aria-label="Sign Out"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                <polyline points="16 17 21 12 16 7" />
+                <line x1="21" y1="12" x2="9" y2="12" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Mobile segmented switcher -->
+        <nav class="mobile-tabs" aria-label="Lobby sections">
+          <button
+            id="tab-rooms"
+            class="mobile-tab active"
+            type="button"
+            data-tab="rooms"
+          >
+            Rooms
+          </button>
+          <button
+            id="tab-friends"
+            class="mobile-tab"
+            type="button"
+            data-tab="friends"
+          >
+            Friends <span id="friends-count-badge" class="pill-count">0</span>
+          </button>
+        </nav>
+
+        <div id="lobby-error" class="banner banner-error hidden" role="alert"></div>
+
+        <main class="lobby-grid">
+          <!-- ROOMS COLUMN -->
+          <section id="panel-rooms" class="lobby-panel active">
+            <div class="card">
+              <div class="card-header">
+                <h2>Start a Voice Room</h2>
+                <span class="tag tag-subtle">P2P Only</span>
+              </div>
+              <form id="create-room-form" class="stack-sm">
+                <input
+                  id="room-name-input"
+                  type="text"
+                  class="input"
+                  placeholder="Room name (e.g. Squad Chat)"
+                  maxlength="60"
+                  required
+                />
+                <div class="visibility-row" role="radiogroup" aria-label="Room visibility">
+                  <button type="button" class="seg-btn active" data-visibility="friends">
+                    Friends
+                  </button>
+                  <button type="button" class="seg-btn" data-visibility="private">
+                    Invite Only
+                  </button>
+                  <button type="button" class="seg-btn" data-visibility="public">
+                    Public
+                  </button>
+                </div>
+                <button id="btn-create-room" class="btn btn-primary btn-block" type="submit">
+                  Create &amp; Join Room
+                </button>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>Join with Code</h2>
+              </div>
+              <form id="join-code-form" class="inline-form">
+                <input
+                  id="join-code-input"
+                  type="text"
+                  class="input input-code"
+                  placeholder="ROOM CODE"
+                  maxlength="32"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button class="btn btn-secondary" type="submit">Join</button>
+              </form>
+            </div>
+
+            <div class="card card-grow">
+              <div class="card-header">
+                <h2>Available Rooms</h2>
+                <button
+                  id="btn-refresh-rooms"
+                  class="btn btn-ghost btn-xs"
+                  type="button"
+                >
+                  Refresh
+                </button>
+              </div>
+              <ul id="room-list" class="item-list"></ul>
+            </div>
+          </section>
+
+          <!-- FRIENDS COLUMN -->
+          <section id="panel-friends" class="lobby-panel">
+            <div class="card card-grow">
+              <div class="card-header">
+                <h2>Friends</h2>
+                <button
+                  id="btn-refresh-friends"
+                  class="btn btn-ghost btn-xs"
+                  type="button"
+                >
+                  Refresh
+                </button>
+              </div>
+              <p class="hint">
+                Friends can see and join your <strong>Friends</strong> rooms automatically.
+              </p>
+
+              <form id="add-friend-form" class="inline-form">
+                <input
+                  id="add-friend-input"
+                  type="text"
+                  class="input"
+                  placeholder="Add by @username"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button class="btn btn-primary" type="submit">Add</button>
+              </form>
+
+              <div id="friends-scope-banner" class="banner banner-warn hidden">
+                <span>Sign in again to manage friends directly from Voice.</span>
+                <button id="btn-reauth-friends" class="btn btn-secondary btn-xs" type="button">
+                  Re-authorize
+                </button>
+              </div>
+
+              <ul id="friends-list" class="item-list"></ul>
+            </div>
+          </section>
+        </main>
+      </div>
+
+      <!-- 3. ACTIVE ROOM VIEW -->
+      <div id="room-view" class="view room-view hidden">
+        <header class="topbar room-topbar">
+          <div class="topbar-left room-title-group">
+            <button
+              id="btn-leave-top"
+              class="icon-btn"
+              type="button"
+              title="Leave room"
+              aria-label="Leave room"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6" />
+              </svg>
+            </button>
+            <div class="room-heading">
+              <h1 id="room-title" class="room-title">Voice Room</h1>
+              <div class="room-meta">
+                <span id="room-status-dot" class="status-dot status-connected"></span>
+                <span id="room-status-text">Connected</span>
+                <span class="meta-sep">·</span>
+                <span id="room-count-text">1 in room</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="topbar-right">
+            <button
+              id="btn-open-invite"
+              class="btn btn-secondary btn-sm"
+              type="button"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                <circle cx="8.5" cy="7" r="4" />
+                <line x1="20" y1="8" x2="20" y2="14" />
+                <line x1="23" y1="11" x2="17" y2="11" />
+              </svg>
+              <span>Invite</span>
+            </button>
+            <button
+              id="btn-room-settings"
+              class="icon-btn"
+              type="button"
+              title="Voice Settings"
+              aria-label="Voice Settings"
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <div id="room-banner" class="banner banner-warn hidden" role="status"></div>
+
+        <!-- Speaker Stage -->
+        <main class="speaker-stage">
+          <div id="speaker-grid" class="speaker-grid" role="list"></div>
+          <p id="stage-hint" class="stage-hint">
+            Tap any participant to adjust their volume or add them as a friend.
+          </p>
+        </main>
+
+        <!-- Bottom Voice Dock -->
+        <footer class="voice-dock">
+          <div class="dock-meter-wrap" title="Microphone input level">
+            <div class="meter-track meter-track-thin">
+              <div id="dock-meter-fill" class="meter-fill"></div>
+              <div id="dock-meter-threshold" class="meter-threshold"></div>
+            </div>
+            <div class="dock-mode-row">
+              <span id="dock-mode-label" class="dock-mode-label">Voice Activity</span>
+              <span id="dock-speaking-label" class="dock-speaking-label">Silent</span>
+            </div>
+          </div>
+
+          <div class="dock-controls">
+            <button
+              id="btn-voice-toggle"
+              class="dock-btn dock-btn-secondary"
+              type="button"
+              title="Connect or disconnect microphone"
+              aria-label="Toggle voice connection"
+            >
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+                <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+              </svg>
+              <span id="btn-voice-toggle-label">Audio</span>
+            </button>
+
+            <button
+              id="btn-mute"
+              class="dock-btn dock-btn-primary"
+              type="button"
+              aria-pressed="false"
+              aria-label="Mute microphone"
+            >
+              <svg id="icon-mic-on" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" y1="19" x2="12" y2="23" />
+                <line x1="8" y1="23" x2="16" y2="23" />
+              </svg>
+              <svg id="icon-mic-off" class="hidden" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="1" y1="1" x2="23" y2="23" />
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6" />
+                <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23" />
+                <line x1="12" y1="19" x2="12" y2="23" />
+                <line x1="8" y1="23" x2="16" y2="23" />
+              </svg>
+              <span id="btn-mute-label">Mute</span>
+            </button>
+
+            <button
+              id="btn-ptt"
+              class="dock-btn dock-btn-ptt hidden"
+              type="button"
+              aria-label="Hold to talk"
+            >
+              <span class="ptt-dot" aria-hidden="true"></span>
+              <span id="btn-ptt-label">Hold to Talk</span>
+            </button>
+
+            <button
+              id="btn-leave-dock"
+              class="dock-btn dock-btn-danger"
+              type="button"
+              title="Leave voice room"
+              aria-label="Leave voice room"
+            >
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 2.59 3.4z" />
+                <line x1="23" y1="1" x2="1" y2="23" />
+              </svg>
+              <span>Leave</span>
+            </button>
+          </div>
+        </footer>
+      </div>
+
+      <!-- MODAL: PEER VOLUME & ACTIONS SHEET -->
+      <div id="peer-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="peer-sheet-name">
+        <div class="sheet sheet-compact">
+          <div class="sheet-handle" aria-hidden="true"></div>
+          <div class="sheet-header">
+            <div class="peer-sheet-identity">
+              <div id="peer-sheet-avatar" class="avatar avatar-sm"></div>
+              <div>
+                <h2 id="peer-sheet-name" class="sheet-title">Participant</h2>
+                <p id="peer-sheet-sub" class="sheet-subtitle"></p>
+              </div>
+            </div>
+            <button
+              id="btn-close-peer-modal"
+              class="icon-btn"
+              type="button"
+              aria-label="Close participant controls"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div class="sheet-body stack-md">
+            <div class="control-group">
+              <div class="control-label-row">
+                <label for="peer-volume-slider">Volume</label>
+                <span id="peer-volume-value" class="mono-value">100%</span>
+              </div>
+              <input
+                id="peer-volume-slider"
+                type="range"
+                min="0"
+                max="200"
+                step="1"
+                value="100"
+                class="slider"
+              />
+              <div class="slider-ticks">
+                <span>0%</span>
+                <span>100%</span>
+                <span>200%</span>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-peer-mute" class="btn btn-secondary btn-grow" type="button">
+                Mute User
+              </button>
+              <button id="btn-peer-reset-vol" class="btn btn-ghost" type="button">
+                Reset 100%
+              </button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="btn-row">
+              <button id="btn-peer-friend" class="btn btn-primary btn-grow" type="button">
+                Add Friend
+              </button>
+              <button id="btn-peer-reconnect" class="btn btn-ghost" type="button">
+                Reconnect Audio
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: INVITE FRIENDS SHEET -->
+      <div id="invite-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="invite-modal-title">
+        <div class="sheet">
+          <div class="sheet-handle" aria-hidden="true"></div>
+          <div class="sheet-header">
+            <h2 id="invite-modal-title" class="sheet-title">Invite to Room</h2>
+            <button
+              id="btn-close-invite"
+              class="icon-btn"
+              type="button"
+              aria-label="Close invite dialog"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div class="sheet-body stack-md">
+            <div class="invite-code-box">
+              <div>
+                <div class="label-xs">Room Code</div>
+                <div id="invite-code-value" class="invite-code-text">------</div>
+              </div>
+              <button id="btn-copy-code" class="btn btn-secondary btn-sm" type="button">
+                Copy Code
+              </button>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-copy-link" class="btn btn-primary btn-grow" type="button">
+                Copy Invite Link
+              </button>
+              <button id="btn-native-share" class="btn btn-secondary hidden" type="button">
+                Share…
+              </button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="stack-sm">
+              <div class="control-label-row">
+                <h3>Friends</h3>
+                <span id="invite-visibility-note" class="tag tag-subtle"></span>
+              </div>
+              <form id="invite-add-friend-form" class="inline-form">
+                <input
+                  id="invite-add-friend-input"
+                  type="text"
+                  class="input"
+                  placeholder="Add friend by @username"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button class="btn btn-secondary" type="submit">Add</button>
+              </form>
+              <ul id="invite-friends-list" class="item-list item-list-compact"></ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: SETTINGS & MIC SELF-TEST -->
+      <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+        <div class="sheet sheet-tall">
+          <div class="sheet-handle" aria-hidden="true"></div>
+          <div class="sheet-header">
+            <h2 id="settings-modal-title" class="sheet-title">Voice Settings</h2>
+            <button
+              id="btn-close-settings"
+              class="icon-btn"
+              type="button"
+              aria-label="Close settings"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div class="sheet-body stack-lg">
+            <!-- Voice Input Mode -->
+            <section class="settings-section stack-sm">
+              <h3>Input Mode</h3>
+              <div class="mode-cards" role="radiogroup" aria-label="Voice input mode">
+                <button type="button" class="mode-card" data-mode="voice-activity">
+                  <strong>Voice Activity</strong>
+                  <span>Auto-detects speech above threshold</span>
+                </button>
+                <button type="button" class="mode-card" data-mode="push-to-talk">
+                  <strong>Push to Talk</strong>
+                  <span>Transmit only while holding key/button</span>
+                </button>
+                <button type="button" class="mode-card" data-mode="open">
+                  <strong>Open Mic</strong>
+                  <span>Always transmit unless muted</span>
+                </button>
+              </div>
+
+              <div id="ptt-key-row" class="setting-row hidden">
+                <div>
+                  <div class="setting-label">Push-to-Talk Key</div>
+                  <div class="setting-desc">Desktop hotkey (mobile uses on-screen button)</div>
+                </div>
+                <button id="btn-bind-ptt-key" class="btn btn-secondary btn-sm mono-btn" type="button">
+                  Space
+                </button>
+              </div>
+            </section>
+
+            <!-- Mic Self-Test & VAD Sensitivity -->
+            <section class="settings-section stack-md">
+              <div class="control-label-row">
+                <h3>Mic Self-Test &amp; Sensitivity</h3>
+                <span id="selftest-gate-pill" class="gate-pill gate-closed">Idle</span>
+              </div>
+              <p class="hint">
+                Speak normally and slide the threshold line just above your room's background noise.
+              </p>
+
+              <div class="selftest-meter-box">
+                <div class="meter-track meter-track-lg">
+                  <div id="selftest-meter-fill" class="meter-fill"></div>
+                  <div id="selftest-meter-peak" class="meter-peak"></div>
+                  <div id="selftest-meter-threshold" class="meter-threshold"></div>
+                </div>
+                <div class="meter-scale">
+                  <span>Quiet</span>
+                  <span id="selftest-rms-readout" class="mono-value">Level: 0.000</span>
+                  <span>Loud</span>
+                </div>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-selftest-toggle" class="btn btn-primary btn-grow" type="button">
+                  Start Mic Test
+                </button>
+                <button
+                  id="btn-selftest-loopback"
+                  class="btn btn-secondary"
+                  type="button"
+                  aria-pressed="false"
+                  title="Hear your gated microphone output (use headphones to prevent echo)"
+                >
+                  Hear Myself: Off
+                </button>
+              </div>
+              <p id="selftest-error" class="banner banner-error hidden"></p>
+
+              <div class="control-group">
+                <div class="control-label-row">
+                  <label for="vad-threshold-slider">Activation Threshold</label>
+                  <span id="vad-threshold-value" class="mono-value">0.025</span>
+                </div>
+                <input
+                  id="vad-threshold-slider"
+                  type="range"
+                  min="5"
+                  max="95"
+                  step="1"
+                  value="30"
+                  class="slider"
+                />
+              </div>
+
+              <div class="control-group">
+                <div class="control-label-row">
+                  <label for="vad-hold-slider">Release Hold Time</label>
+                  <span id="vad-hold-value" class="mono-value">300 ms</span>
+                </div>
+                <input
+                  id="vad-hold-slider"
+                  type="range"
+                  min="50"
+                  max="1000"
+                  step="25"
+                  value="300"
+                  class="slider"
+                />
+              </div>
+            </section>
+
+            <!-- Output & Audio Processing -->
+            <section class="settings-section stack-md">
+              <h3>Audio Output &amp; Processing</h3>
+              <div class="control-group">
+                <div class="control-label-row">
+                  <label for="master-volume-slider">Master Volume</label>
+                  <span id="master-volume-value" class="mono-value">100%</span>
+                </div>
+                <input
+                  id="master-volume-slider"
+                  type="range"
+                  min="0"
+                  max="200"
+                  step="1"
+                  value="100"
+                  class="slider"
+                />
+              </div>
+
+              <label class="toggle-row">
+                <span>
+                  <span class="setting-label">Echo Cancellation</span>
+                  <span class="setting-desc">Reduces speaker feedback into your mic</span>
+                </span>
+                <input id="toggle-echo" type="checkbox" class="switch" checked />
+              </label>
+
+              <label class="toggle-row">
+                <span>
+                  <span class="setting-label">Noise Suppression</span>
+                  <span class="setting-desc">Filters fans, keyboard clicks, and hum</span>
+                </span>
+                <input id="toggle-noise" type="checkbox" class="switch" checked />
+              </label>
+
+              <label class="toggle-row">
+                <span>
+                  <span class="setting-label">Auto Gain Control</span>
+                  <span class="setting-desc">Balances quiet and loud speech automatically</span>
+                </span>
+                <input id="toggle-agc" type="checkbox" class="switch" checked />
+              </label>
+            </section>
+
+            <div class="settings-footer">
+              <button id="btn-install-settings" class="btn btn-secondary btn-sm hidden" type="button">
+                Install App
+              </button>
+              <button id="btn-reset-settings" class="btn btn-ghost btn-sm" type="button">
+                Reset Defaults
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="https://lobby.serializer.ca/lobby.min.js"></script>
+    <script src="app.min.js"></script>
+  </body>
+</html>
