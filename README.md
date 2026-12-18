@@ -1,5 +1,7 @@
 # Voice
 
+**Try it live at [https://voice.serializer.ca/](https://voice.serializer.ca/)**
+
 A slick, peer-to-peer voice chat Progressive Web App (PWA) powered by [Lobby](https://lobby.serializer.ca).
 
 ## Features
