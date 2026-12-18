@@ -296,6 +296,7 @@ export interface LobbyClientLike {
 export interface LobbyGlobal {
   LobbyClient: new (config: {
     serverUrl: string;
+    baseUrl?: string;
     persistSession?: boolean;
     logLevel?: 'silent' | 'error' | 'warn' | 'info' | 'debug';
   }) => LobbyClientLike;

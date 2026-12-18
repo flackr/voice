@@ -2,7 +2,7 @@
   "name": "Voice — Peer-to-Peer Voice Chat",
   "short_name": "Voice",
   "description": "Fast, peer-to-peer voice chat rooms powered by Lobby.",
-  "start_url": "./index.html",
+  "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",

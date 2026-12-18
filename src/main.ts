@@ -97,6 +97,14 @@ class VoiceApp {
   }
 
   async init(): Promise<void> {
+    // Normalize /index.html (e.g. from older installed PWA shortcuts) to the
+    // canonical directory URL so website and installed PWA share one Lobby scope.
+    if (/\/index\.html?$/i.test(window.location.pathname)) {
+      const canonical = new URL(window.location.href);
+      canonical.pathname = canonical.pathname.replace(/\/index\.html?$/i, '/');
+      window.history.replaceState({}, '', canonical.toString());
+    }
+
     this.#bindEvents();
     this.#syncSettingsUi(this.#settings.get());
     this.#syncVisibilityButtons();
@@ -105,8 +113,10 @@ class VoiceApp {
 
     try {
       const lobby = getLobbyGlobal();
+      const canonicalBaseUrl = new URL('./', window.location.href).href;
       this.#client = new lobby.LobbyClient({
         serverUrl: LOBBY_SERVER_URL,
+        baseUrl: canonicalBaseUrl,
         persistSession: true,
         logLevel: 'warn',
       });
