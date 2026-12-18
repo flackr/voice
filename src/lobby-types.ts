@@ -163,14 +163,14 @@ export interface LobbyRoomLike {
   readonly epoch: number;
   readonly connectionStatus: RoomConnectionStatus;
   readonly voice: VoiceChatLike;
-  readonly peerPings: Record<string, number>;
+  getPeerPings(): Record<string, number>;
+  getPeerPing(clientId: string): number | null;
   onConnectionChange(
     listener: (event: RoomConnectionEvent) => void
   ): () => void;
   onPeerPingUpdate(
     listener: (event: PeerPingUpdateEvent) => void
   ): () => void;
-  onLeave(listener: () => void): () => void;
   leave(): Promise<void>;
 }
 

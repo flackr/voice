@@ -651,13 +651,6 @@ class VoiceApp {
         room.onPeerPingUpdate(() => {
           this.#renderSpeakerGrid();
         }),
-        room.onLeave(() => {
-          if (this.#activeRoom === room) {
-            this.#cleanupRoomState();
-            this.#showView('lobby');
-            void this.#refreshRooms();
-          }
-        }),
         room.voice.on('statechange', () => {
           this.#syncRoomDock();
           this.#renderSpeakerGrid();
@@ -975,7 +968,10 @@ class VoiceApp {
         badges.appendChild(vol);
       }
 
-      const rtt = room.peerPings[peer.clientId];
+      const rtt =
+        typeof room.getPeerPing === 'function'
+          ? room.getPeerPing(peer.clientId)
+          : null;
       if (typeof rtt === 'number') {
         const ping = document.createElement('span');
         ping.className = 'mini-pill';
@@ -1109,7 +1105,10 @@ class VoiceApp {
     } else {
       subParts.push('Not in voice');
     }
-    const rtt = this.#activeRoom?.peerPings[peer.clientId];
+    const rtt =
+      typeof this.#activeRoom?.getPeerPing === 'function'
+        ? this.#activeRoom.getPeerPing(peer.clientId)
+        : null;
     if (typeof rtt === 'number') subParts.push(`${rtt} ms`);
     el('peer-sheet-sub').textContent = subParts.join(' · ');
 
