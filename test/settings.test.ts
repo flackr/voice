@@ -80,6 +80,7 @@ describe('SettingsStore & audio curves', () => {
       JSON.stringify({
         theme: 'neon',
         mode: 'invalid-mode',
+        defaultVisibility: 'public',
         vadThreshold: 99,
         vadHoldMs: -50,
         masterVolume: 50,
@@ -93,6 +94,7 @@ describe('SettingsStore & audio curves', () => {
     const s = store.get();
     expect(s.theme).toBe('system');
     expect(s.mode).toBe('voice-activity');
+    expect(s.defaultVisibility).toBe('friends');
     expect(s.vadThreshold).toBeLessThanOrEqual(0.35);
     expect(s.vadHoldMs).toBe(50);
     expect(s.masterVolume).toBe(2);

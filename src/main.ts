@@ -12,7 +12,6 @@ import {
   type LobbyRoomLike,
   type RoomConnectionEvent,
   type RoomSummary,
-  type RoomVisibility,
   type VideoChatLike,
   type VoicePeerState,
   type VoiceTransmissionMode,
@@ -24,6 +23,7 @@ import {
   meterPercentToRms,
   rmsToMeterPercent,
   SettingsStore,
+  type CreatableRoomVisibility,
   type ThemePreference,
   type VoiceAppSettings,
 } from './settings.ts';
@@ -85,7 +85,7 @@ class VoiceApp {
   #unsubRoom: Array<() => void> = [];
   #appliedPeerAudioKeys: Set<string> = new Set();
 
-  #selectedVisibility: RoomVisibility = 'friends';
+  #selectedVisibility: CreatableRoomVisibility = 'friends';
   #selectedPeerClientId: string | null = null;
   #selfTestLoopback: boolean = false;
   #bindingPttKey: boolean = false;
@@ -2277,8 +2277,8 @@ class VoiceApp {
       '.visibility-row .seg-btn'
     )) {
       btn.addEventListener('click', () => {
-        const vis = btn.dataset.visibility as RoomVisibility | undefined;
-        if (vis) {
+        const vis = btn.dataset.visibility;
+        if (vis === 'friends' || vis === 'private') {
           this.#selectedVisibility = vis;
           this.#syncVisibilityButtons();
         }

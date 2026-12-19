@@ -1,4 +1,6 @@
-import type { RoomVisibility, VoiceTransmissionMode } from './lobby-types.ts';
+import type { VoiceTransmissionMode } from './lobby-types.ts';
+
+export type CreatableRoomVisibility = 'friends' | 'private';
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -27,7 +29,7 @@ export interface VoiceAppSettings {
   audioInputId: string;
   audioOutputId: string;
   videoInputId: string;
-  defaultVisibility: RoomVisibility;
+  defaultVisibility: CreatableRoomVisibility;
   peerAudio: Record<string, StoredPeerAudio>;
 }
 
@@ -59,10 +61,9 @@ const VALID_MODES: readonly VoiceTransmissionMode[] = [
   'open',
 ];
 
-const VALID_VISIBILITIES: readonly RoomVisibility[] = [
+const VALID_VISIBILITIES: readonly CreatableRoomVisibility[] = [
   'friends',
   'private',
-  'public',
 ];
 
 export const METER_MAX_RMS = 0.35;
@@ -132,9 +133,9 @@ export function sanitizeSettings(raw: unknown): VoiceAppSettings {
     ? (obj.mode as VoiceTransmissionMode)
     : DEFAULT_SETTINGS.mode;
   const defaultVisibility = VALID_VISIBILITIES.includes(
-    obj.defaultVisibility as RoomVisibility
+    obj.defaultVisibility as CreatableRoomVisibility
   )
-    ? (obj.defaultVisibility as RoomVisibility)
+    ? (obj.defaultVisibility as CreatableRoomVisibility)
     : DEFAULT_SETTINGS.defaultVisibility;
 
   const peerAudio: Record<string, StoredPeerAudio> = {};
