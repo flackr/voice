@@ -882,7 +882,9 @@ class VoiceApp {
     this.#fallbackVideoMedia = null;
     this.#videoMedia = null;
     this.#videoStreams = [];
+    this.#exitSpotlightFullscreenIfActive();
     for (const video of this.#videoElements.values()) {
+      this.#exitPipIfTarget(video);
       video.pause();
       video.srcObject = null;
     }
@@ -932,6 +934,7 @@ class VoiceApp {
     const activeKeys = new Set(streams.map((s) => s.key));
     for (const [key, video] of this.#videoElements.entries()) {
       if (!activeKeys.has(key)) {
+        this.#exitPipIfTarget(video);
         video.pause();
         video.srcObject = null;
         this.#videoElements.delete(key);
@@ -1043,6 +1046,41 @@ class VoiceApp {
     return this.#videoStreams.find((s) => s.kind === 'screen') ?? null;
   }
 
+  #exitSpotlightFullscreenIfActive(): void {
+    const stage = el('spotlight-stage');
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const fsEl = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+    if (fsEl && (fsEl === stage || stage.contains(fsEl))) {
+      if (typeof doc.exitFullscreen === 'function') {
+        void doc.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        try {
+          void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+        } catch {
+          // Ignore legacy fullscreen exit errors.
+        }
+      }
+    }
+  }
+
+  #exitPipIfTarget(target: Element): void {
+    const doc = document as Document & {
+      pictureInPictureElement?: Element | null;
+      exitPictureInPicture?: () => Promise<void>;
+    };
+    const pipEl = doc.pictureInPictureElement ?? null;
+    if (
+      pipEl &&
+      (pipEl === target || target.contains(pipEl)) &&
+      typeof doc.exitPictureInPicture === 'function'
+    ) {
+      void doc.exitPictureInPicture().catch(() => {});
+    }
+  }
+
   #renderSpotlight(): void {
     const stage = el('spotlight-stage');
     const host = el('spotlight-video-host');
@@ -1053,6 +1091,8 @@ class VoiceApp {
     const screenShares = this.#videoStreams.filter((s) => s.kind === 'screen');
 
     if (!spotlight) {
+      this.#exitSpotlightFullscreenIfActive();
+      this.#exitPipIfTarget(host);
       stage.classList.add('hidden');
       host.innerHTML = '';
 
@@ -2098,6 +2138,11 @@ class VoiceApp {
     window.addEventListener('resize', syncViewport);
     window.visualViewport?.addEventListener('resize', syncViewport);
     window.visualViewport?.addEventListener('scroll', syncViewport);
+    document.addEventListener('fullscreenchange', () => {
+      if (!el('room-view').classList.contains('hidden')) {
+        this.#scheduleSpeakerGridLayout();
+      }
+    });
 
     const stage = document.querySelector<HTMLElement>('.speaker-stage');
     if (stage && typeof ResizeObserver === 'function') {

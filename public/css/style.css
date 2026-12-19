@@ -938,6 +938,17 @@ select {
   box-shadow: var(--shadow-lg);
 }
 
+.spotlight-frame:fullscreen,
+.spotlight-frame:-webkit-full-screen {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0;
+  border: none;
+}
+
 .spotlight-video-host {
   width: 100%;
   height: 100%;
