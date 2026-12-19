@@ -36,7 +36,7 @@ export const SETTINGS_STORAGE_KEY = 'lobby-voice:settings:v1';
 export const DEFAULT_SETTINGS: VoiceAppSettings = {
   theme: 'system',
   mode: 'voice-activity',
-  vadThreshold: 0.025,
+  vadThreshold: 0.010,
   vadHoldMs: 300,
   pttKey: 'Space',
   masterVolume: 1,
