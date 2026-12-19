@@ -1,3 +1,4 @@
+import { computeStageLayout } from './grid-layout.ts';
 import {
   addFriendByInput,
   closeRoomById,
@@ -91,6 +92,7 @@ class VoiceApp {
   #bindingPttKey: boolean = false;
   #receiveOnlyMode: boolean = false;
   #deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+  #stageLayoutRafId: number | null = null;
 
   constructor() {
     this.#selectedVisibility = this.#settings.get().defaultVisibility;
@@ -170,6 +172,9 @@ class VoiceApp {
     el('auth-view').classList.toggle('hidden', view !== 'auth');
     el('lobby-view').classList.toggle('hidden', view !== 'lobby');
     el('room-view').classList.toggle('hidden', view !== 'room');
+    if (view === 'room') {
+      this.#scheduleSpeakerGridLayout();
+    }
   }
 
   #setLobbyTab(tab: 'rooms' | 'friends'): void {
@@ -1073,6 +1078,7 @@ class VoiceApp {
         minimizedBar.classList.add('hidden');
         minimizedBar.innerHTML = '';
       }
+      this.#updateSpeakerGridLayout();
       return;
     }
 
@@ -1117,6 +1123,7 @@ class VoiceApp {
       switcher.classList.add('hidden');
       switcher.innerHTML = '';
     }
+    this.#updateSpeakerGridLayout();
   }
 
   async #toggleCamera(): Promise<void> {
@@ -1587,6 +1594,84 @@ class VoiceApp {
       this.#participants.length === 0
         ? 'You are the only one here — tap Invite to bring friends in.'
         : 'Tap any participant to adjust their volume or add them as a friend.';
+
+    this.#updateSpeakerGridLayout();
+  }
+
+  #scheduleSpeakerGridLayout(): void {
+    if (this.#stageLayoutRafId !== null) return;
+    this.#stageLayoutRafId = window.requestAnimationFrame(() => {
+      this.#stageLayoutRafId = null;
+      this.#updateSpeakerGridLayout();
+    });
+  }
+
+  #updateSpeakerGridLayout(): void {
+    const stage = document.querySelector<HTMLElement>('.speaker-stage');
+    const grid = el('speaker-grid');
+    if (!stage) return;
+
+    const spotlight = this.#getSpotlightStream();
+    const hasSpotlight = Boolean(spotlight);
+    stage.classList.toggle('has-spotlight', hasSpotlight);
+
+    const tileCount = grid.children.length || 1 + this.#participants.length;
+    const stageStyles = window.getComputedStyle(stage);
+    const padX =
+      (parseFloat(stageStyles.paddingLeft) || 0) +
+      (parseFloat(stageStyles.paddingRight) || 0);
+    const padY =
+      (parseFloat(stageStyles.paddingTop) || 0) +
+      (parseFloat(stageStyles.paddingBottom) || 0);
+    const stageGap = parseFloat(stageStyles.rowGap) || 14;
+
+    const stageWidth = Math.max(0, stage.clientWidth - padX);
+    const stageHeight = Math.max(0, stage.clientHeight - padY);
+    if (stageWidth === 0 || stageHeight === 0) return;
+
+    let reservedChromeHeight = 0;
+    const hint = el('stage-hint');
+    if (!hasSpotlight && hint.offsetHeight > 0) {
+      reservedChromeHeight += hint.offsetHeight + stageGap;
+    }
+    const minimizedBar = el('minimized-shares');
+    if (
+      !minimizedBar.classList.contains('hidden') &&
+      minimizedBar.offsetHeight > 0
+    ) {
+      reservedChromeHeight += minimizedBar.offsetHeight + stageGap;
+    }
+    const switcher = el('spotlight-switcher');
+    if (
+      hasSpotlight &&
+      !switcher.classList.contains('hidden') &&
+      switcher.offsetHeight > 0
+    ) {
+      reservedChromeHeight += switcher.offsetHeight + 8;
+    }
+
+    const layout = computeStageLayout({
+      stageWidth,
+      stageHeight,
+      tileCount,
+      hasSpotlight,
+      reservedChromeHeight,
+    });
+
+    if (hasSpotlight && layout.spotlightMaxHeight > 0) {
+      stage.style.setProperty(
+        '--spotlight-max-h',
+        `${layout.spotlightMaxHeight}px`
+      );
+    } else {
+      stage.style.removeProperty('--spotlight-max-h');
+    }
+
+    grid.style.setProperty('--grid-cols', String(layout.columns));
+    grid.style.setProperty('--tile-w', `${layout.tileWidth}px`);
+    grid.style.setProperty('--tile-h', `${layout.tileHeight}px`);
+    grid.style.setProperty('--tile-gap', `${layout.gap}px`);
+    stage.classList.toggle('is-scrollable', !layout.fitsWithoutScroll);
   }
 
   #createSpeakingBars(): HTMLSpanElement {
@@ -2004,12 +2089,25 @@ class VoiceApp {
         const list = el('chat-messages');
         list.scrollTop = list.scrollHeight;
       }
+      if (!el('room-view').classList.contains('hidden')) {
+        this.#scheduleSpeakerGridLayout();
+      }
     };
 
     syncViewport();
     window.addEventListener('resize', syncViewport);
     window.visualViewport?.addEventListener('resize', syncViewport);
     window.visualViewport?.addEventListener('scroll', syncViewport);
+
+    const stage = document.querySelector<HTMLElement>('.speaker-stage');
+    if (stage && typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(() => {
+        if (!el('room-view').classList.contains('hidden')) {
+          this.#scheduleSpeakerGridLayout();
+        }
+      });
+      ro.observe(stage);
+    }
   }
 
   #supportsAudioOutputSelection(): boolean {
