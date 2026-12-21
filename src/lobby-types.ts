@@ -97,6 +97,7 @@ export interface VoiceConnectOptions {
   mode?: VoiceTransmissionMode;
   muted?: boolean;
   receiveOnly?: boolean;
+  stream?: MediaStream;
   audioConstraints?: boolean | MediaTrackConstraints;
   vadThreshold?: number;
   vadHoldMs?: number;

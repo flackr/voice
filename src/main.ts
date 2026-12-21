@@ -1,3 +1,4 @@
+import { acquireAudioInputStream } from './audio-input.ts';
 import { computeStageLayout } from './grid-layout.ts';
 import {
   addFriendByInput,
@@ -93,6 +94,10 @@ class VoiceApp {
   #receiveOnlyMode: boolean = false;
   #deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
   #stageLayoutRafId: number | null = null;
+  #roomAudioStream: MediaStream | null = null;
+  #activeRoomMicLabel: string = '';
+  #activeRoomMicFallback: boolean = false;
+  #activeRoomMicMismatch: boolean = false;
 
   constructor() {
     this.#selectedVisibility = this.#settings.get().defaultVisibility;
@@ -187,6 +192,7 @@ class VoiceApp {
   #openSettingsModal(): void {
     this.#syncSettingsUi(this.#settings.get());
     this.#syncSelfTestControls();
+    this.#renderActiveMicHint();
     void this.#refreshDevices();
     el('settings-modal').classList.remove('hidden');
   }
@@ -800,6 +806,47 @@ class VoiceApp {
     }
   }
 
+  #releaseRoomAudioStream(): void {
+    if (this.#roomAudioStream) {
+      for (const track of this.#roomAudioStream.getTracks()) {
+        track.stop();
+      }
+      this.#roomAudioStream = null;
+    }
+    this.#activeRoomMicLabel = '';
+    this.#activeRoomMicFallback = false;
+    this.#activeRoomMicMismatch = false;
+    this.#renderActiveMicHint();
+  }
+
+  #renderActiveMicHint(): void {
+    const hint = document.getElementById('audio-input-hint');
+    if (!hint) return;
+    if (this.#selfTest.running) {
+      const label = this.#selfTest.activeInputLabel || 'Default Microphone';
+      if (this.#selfTest.fellBackToDefault) {
+        hint.textContent = `Mic test active: ${label} (selected microphone unavailable — fell back to default).`;
+      } else if (this.#selfTest.deviceMismatch) {
+        hint.textContent = `Mic test active: ${label} (OS/browser overrode selected microphone).`;
+      } else {
+        hint.textContent = `Mic test active: ${label}`;
+      }
+      return;
+    }
+    if (this.#activeRoom?.voice.connected && !this.#receiveOnlyMode && this.#activeRoomMicLabel) {
+      if (this.#activeRoomMicFallback) {
+        hint.textContent = `Active in room: ${this.#activeRoomMicLabel} (selected microphone unavailable — fell back to default).`;
+      } else if (this.#activeRoomMicMismatch) {
+        hint.textContent = `Active in room: ${this.#activeRoomMicLabel} (OS/browser overrode selected microphone).`;
+      } else {
+        hint.textContent = `Active in room: ${this.#activeRoomMicLabel}`;
+      }
+      return;
+    }
+    hint.textContent =
+      'Choose a specific microphone or follow your system default.';
+  }
+
   async #connectVoiceInRoom(receiveOnly: boolean): Promise<void> {
     const room = this.#activeRoom;
     if (!room) return;
@@ -811,33 +858,52 @@ class VoiceApp {
       this.#syncSelfTestControls();
     }
 
+    // Release any previously owned microphone track before opening a new one.
+    this.#releaseRoomAudioStream();
+
     try {
       this.#showRoomBanner('');
       this.#receiveOnlyMode = receiveOnly;
+      let stream: MediaStream | undefined;
+      if (!receiveOnly) {
+        const acquired = await acquireAudioInputStream({
+          deviceId: s.audioInputId || undefined,
+          echoCancellation: s.echoCancellation,
+          noiseSuppression: s.noiseSuppression,
+          autoGainControl: s.autoGainControl,
+        });
+        stream = acquired.stream;
+        this.#roomAudioStream = acquired.stream;
+        this.#activeRoomMicLabel = acquired.activeLabel;
+        this.#activeRoomMicFallback = acquired.fellBackToDefault;
+        this.#activeRoomMicMismatch = acquired.deviceMismatch;
+        if (acquired.fellBackToDefault) {
+          this.#toast(
+            `Saved microphone unavailable — using ${acquired.activeLabel || 'System Default'}.`
+          );
+        } else if (acquired.deviceMismatch) {
+          this.#toast(
+            `OS/browser routed audio to ${acquired.activeLabel || 'System Default'}.`
+          );
+        }
+      }
       await room.voice.connect({
         mode: s.mode,
         muted: s.muted,
         receiveOnly,
+        ...(stream ? { stream } : {}),
         vadThreshold: s.vadThreshold,
         vadHoldMs: s.vadHoldMs,
         masterVolume: s.masterVolume,
         outputDeviceId: s.audioOutputId || undefined,
-        audioConstraints: receiveOnly
-          ? undefined
-          : {
-              echoCancellation: s.echoCancellation,
-              noiseSuppression: s.noiseSuppression,
-              autoGainControl: s.autoGainControl,
-              ...(s.audioInputId
-                ? { deviceId: { ideal: s.audioInputId } }
-                : {}),
-            },
       });
       this.#applyStoredPeerAudio(room.voice.getParticipants());
+      this.#renderActiveMicHint();
       void this.#refreshDevices();
       this.#syncRoomDock();
       this.#renderSpeakerGrid();
     } catch (err) {
+      this.#releaseRoomAudioStream();
       if (!receiveOnly) {
         // Fallback cleanly to listen-only so the user can still hear friends.
         const msg =
@@ -874,6 +940,7 @@ class VoiceApp {
   }
 
   #cleanupRoomState(): void {
+    this.#releaseRoomAudioStream();
     for (const unsub of this.#unsubRoom) {
       unsub();
     }
@@ -2063,7 +2130,7 @@ class VoiceApp {
 
     const s = this.#settings.get();
     try {
-      await this.#selfTest.start({
+      const acquired = await this.#selfTest.start({
         threshold: s.vadThreshold,
         holdMs: s.vadHoldMs,
         loopback: this.#selfTestLoopback,
@@ -2080,8 +2147,19 @@ class VoiceApp {
         },
         onStop: () => {
           this.#syncSelfTestControls();
+          this.#renderActiveMicHint();
         },
       });
+      if (acquired.fellBackToDefault) {
+        this.#toast(
+          `Saved microphone unavailable — testing ${acquired.activeLabel || 'System Default'}.`
+        );
+      } else if (acquired.deviceMismatch) {
+        this.#toast(
+          `OS/browser routed mic test to ${acquired.activeLabel || 'System Default'}.`
+        );
+      }
+      this.#renderActiveMicHint();
       void this.#refreshDevices();
       this.#syncSelfTestControls();
     } catch (err) {
@@ -2089,6 +2167,7 @@ class VoiceApp {
         err instanceof Error ? err.message : 'Unable to access microphone.';
       errEl.classList.remove('hidden');
       this.#syncSelfTestControls();
+      this.#renderActiveMicHint();
     }
   }
 
@@ -2496,12 +2575,14 @@ class VoiceApp {
       if (!room) return;
       if (room.voice.connected && !this.#receiveOnlyMode) {
         room.voice.disconnect();
+        this.#releaseRoomAudioStream();
         this.#syncRoomDock();
         this.#renderSpeakerGrid();
       } else {
         if (room.voice.connected) {
           room.voice.disconnect();
         }
+        this.#releaseRoomAudioStream();
         void this.#connectVoiceInRoom(false);
       }
     });
@@ -2812,9 +2893,17 @@ class VoiceApp {
         }
         if (this.#activeRoom?.voice.connected && !this.#receiveOnlyMode) {
           this.#activeRoom.voice.disconnect();
+          this.#releaseRoomAudioStream();
           await this.#connectVoiceInRoom(false);
-          this.#toast('Switched microphone.');
+          if (
+            this.#activeRoomMicLabel &&
+            !this.#activeRoomMicFallback &&
+            !this.#activeRoomMicMismatch
+          ) {
+            this.#toast(`Switched microphone to ${this.#activeRoomMicLabel}.`);
+          }
         }
+        this.#renderActiveMicHint();
       }
     );
 
@@ -2843,20 +2932,33 @@ class VoiceApp {
       void this.#refreshDevices();
     });
 
-    const onProcessingChange = () => {
+    const onProcessingChange = async () => {
       const updated = this.#settings.update({
         echoCancellation: el<HTMLInputElement>('toggle-echo').checked,
         noiseSuppression: el<HTMLInputElement>('toggle-noise').checked,
         autoGainControl: el<HTMLInputElement>('toggle-agc').checked,
       });
       this.#syncSettingsUi(updated);
-      if (this.#activeRoom?.voice.connected) {
-        this.#toast('Audio processing updated (reconnect Audio to apply).');
+      if (this.#selfTest.running) {
+        this.#selfTest.stop();
+        await this.#toggleSelfTest();
+      }
+      if (this.#activeRoom?.voice.connected && !this.#receiveOnlyMode) {
+        this.#activeRoom.voice.disconnect();
+        this.#releaseRoomAudioStream();
+        await this.#connectVoiceInRoom(false);
+        this.#toast('Audio processing applied.');
       }
     };
-    el('toggle-echo').addEventListener('change', onProcessingChange);
-    el('toggle-noise').addEventListener('change', onProcessingChange);
-    el('toggle-agc').addEventListener('change', onProcessingChange);
+    el('toggle-echo').addEventListener('change', () => {
+      void onProcessingChange();
+    });
+    el('toggle-noise').addEventListener('change', () => {
+      void onProcessingChange();
+    });
+    el('toggle-agc').addEventListener('change', () => {
+      void onProcessingChange();
+    });
 
     el('btn-reset-settings').addEventListener('click', () => {
       const reset = this.#settings.reset();
@@ -2864,6 +2966,7 @@ class VoiceApp {
       this.#syncVisibilityButtons();
       this.#syncSettingsUi(reset);
       this.#renderDeviceSelects();
+      this.#renderActiveMicHint();
       void this.#applyAudioOutputDevice('');
       this.#toast('Settings reset to defaults.');
     });

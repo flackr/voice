@@ -1,5 +1,7 @@
 import { clamp } from './settings.ts';
 
+import { acquireAudioInputStream, type AcquiredAudioInput } from './audio-input.ts';
+
 export interface VadSampleResult {
   rms: number;
   peak: number;
@@ -120,6 +122,10 @@ export class MicSelfTest {
   #rafId: number | null = null;
   #onSample: ((result: VadSampleResult) => void) | null = null;
   #onStop: (() => void) | null = null;
+  #activeInputLabel: string = '';
+  #activeInputDeviceId: string = '';
+  #fellBackToDefault: boolean = false;
+  #deviceMismatch: boolean = false;
 
   get running(): boolean {
     return this.#running;
@@ -129,7 +135,23 @@ export class MicSelfTest {
     return this.#loopback;
   }
 
-  async start(options: MicSelfTestOptions): Promise<void> {
+  get activeInputLabel(): string {
+    return this.#activeInputLabel;
+  }
+
+  get activeInputDeviceId(): string {
+    return this.#activeInputDeviceId;
+  }
+
+  get fellBackToDefault(): boolean {
+    return this.#fellBackToDefault;
+  }
+
+  get deviceMismatch(): boolean {
+    return this.#deviceMismatch;
+  }
+
+  async start(options: MicSelfTestOptions): Promise<AcquiredAudioInput> {
     this.stop();
 
     if (
@@ -160,24 +182,23 @@ export class MicSelfTest {
       void audioContext.setSinkId(options.outputDeviceId).catch(() => {});
     }
 
-    const constraints: MediaTrackConstraints = {
-      echoCancellation: options.audioConstraints.echoCancellation,
-      noiseSuppression: options.audioConstraints.noiseSuppression,
-      autoGainControl: options.audioConstraints.autoGainControl,
-    };
-    if (options.audioConstraints.deviceId) {
-      constraints.deviceId = { ideal: options.audioConstraints.deviceId };
-    }
-
-    let stream: MediaStream;
+    let acquired: AcquiredAudioInput;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: constraints,
+      acquired = await acquireAudioInputStream({
+        deviceId: options.audioConstraints.deviceId,
+        echoCancellation: options.audioConstraints.echoCancellation,
+        noiseSuppression: options.audioConstraints.noiseSuppression,
+        autoGainControl: options.audioConstraints.autoGainControl,
       });
     } catch (err) {
       void audioContext.close();
       throw err;
     }
+    const stream = acquired.stream;
+    this.#activeInputLabel = acquired.activeLabel;
+    this.#activeInputDeviceId = acquired.activeDeviceId;
+    this.#fellBackToDefault = acquired.fellBackToDefault;
+    this.#deviceMismatch = acquired.deviceMismatch;
 
     await resumePromise;
 
@@ -233,6 +254,7 @@ export class MicSelfTest {
     };
 
     this.#rafId = requestAnimationFrame(tick);
+    return acquired;
   }
 
   updateConfig(config: {
@@ -301,6 +323,10 @@ export class MicSelfTest {
     this.#source = null;
     this.#analyser = null;
     this.#loopbackGain = null;
+    this.#activeInputLabel = '';
+    this.#activeInputDeviceId = '';
+    this.#fellBackToDefault = false;
+    this.#deviceMismatch = false;
     this.#evaluator.reset();
     const onStop = this.#onStop;
     this.#onSample = null;
