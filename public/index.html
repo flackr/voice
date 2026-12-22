@@ -29,6 +29,29 @@
       <!-- Toast notifications -->
       <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
+      <!-- Service worker update banner -->
+      <div
+        id="sw-update-banner"
+        class="sw-update-banner hidden"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="sw-update-text">A new version of Voice is available.</span>
+        <div class="sw-update-actions">
+          <button id="btn-sw-reload" class="btn btn-primary btn-xs" type="button">
+            Reload
+          </button>
+          <button
+            id="btn-sw-dismiss"
+            class="icon-btn sw-update-dismiss"
+            type="button"
+            aria-label="Dismiss update notice"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
       <!-- 1. AUTH VIEW -->
       <main id="auth-view" class="view auth-view">
         <div class="auth-card">

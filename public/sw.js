@@ -1,4 +1,4 @@
-const CACHE_VERSION = 11;
+const CACHE_VERSION = 12;
 const CACHE_NAME = `lobby-voice-v${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = [
@@ -15,9 +15,20 @@ const APP_SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL_ASSETS))
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        cache.addAll(
+          APP_SHELL_ASSETS.map((url) => new Request(url, { cache: 'reload' }))
+        )
+      )
   );
-  self.skipWaiting();
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -47,25 +58,28 @@ self.addEventListener('fetch', (event) => {
   // Network-first for HTML navigations so deploys and ?room=CODE links stay fresh.
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req).catch(() => caches.match('./index.html'))
+      fetch(req).catch(() =>
+        caches.open(CACHE_NAME).then((cache) => cache.match('./index.html'))
+      )
     );
     return;
   }
 
-  // Stale-while-revalidate for same-origin static app shell assets.
+  // Serve static app shell assets from this version's cache so assets stay
+  // consistent until the user activates a newly installed service worker.
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((res) => {
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(req).then((cached) => {
+        if (cached) {
+          return cached;
+        }
+        return fetch(req).then((res) => {
           if (res && res.status === 200 && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            cache.put(req, res.clone());
           }
           return res;
-        })
-        .catch(() => cached);
-
-      return cached || networkFetch;
-    })
+        });
+      })
+    )
   );
 });

@@ -29,6 +29,7 @@ import {
   type ThemePreference,
   type VoiceAppSettings,
 } from './settings.ts';
+import { ServiceWorkerUpdater } from './sw-update.ts';
 import {
   supportsCamera,
   supportsScreenShare,
@@ -2437,14 +2438,53 @@ class VoiceApp {
     }
   }
 
+  #showUpdateBanner(): void {
+    const reloadBtn = el<HTMLButtonElement>('btn-sw-reload');
+    reloadBtn.disabled = false;
+    reloadBtn.textContent = 'Reload';
+    el('sw-update-banner').classList.remove('hidden');
+  }
+
+  #hideUpdateBanner(): void {
+    el('sw-update-banner').classList.add('hidden');
+  }
+
   #registerServiceWorker(): void {
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js').catch(() => {
-          // Ignore SW registration failures on non-HTTPS dev origins.
-        });
+    if (!('serviceWorker' in navigator)) return;
+
+    const updater = new ServiceWorkerUpdater({
+      container: navigator.serviceWorker,
+      scriptUrl: './sw.js',
+      onUpdateAvailable: () => {
+        this.#showUpdateBanner();
+      },
+      reload: () => {
+        window.location.reload();
+      },
+    });
+
+    el('btn-sw-reload').addEventListener('click', () => {
+      const reloadBtn = el<HTMLButtonElement>('btn-sw-reload');
+      reloadBtn.disabled = true;
+      reloadBtn.textContent = 'Reloading…';
+      updater.applyUpdate();
+    });
+    el('btn-sw-dismiss').addEventListener('click', () => {
+      updater.dismiss();
+      this.#hideUpdateBanner();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        updater.checkForUpdate();
+      }
+    });
+
+    window.addEventListener('load', () => {
+      updater.register().catch(() => {
+        // Ignore SW registration failures on non-HTTPS dev origins.
       });
-    }
+    });
   }
 
   // ---------------- DOM Event Wiring ----------------
