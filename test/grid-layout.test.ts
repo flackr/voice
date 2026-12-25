@@ -1,6 +1,11 @@
 import { describe, expect, test } from '@jest/globals';
 
-import { computeStageLayout, computeTileLayout } from '../src/grid-layout.ts';
+import {
+  computeDeviceOptimalAspectRatio,
+  computeStageLayout,
+  computeTileLayout,
+  resolveSpotlightTarget,
+} from '../src/grid-layout.ts';
 
 describe('computeTileLayout', () => {
   test('scales tiles large to fill available desktop space when few participants are present', () => {
@@ -141,16 +146,134 @@ describe('computeStageLayout', () => {
     expect(withSpotlight.fitsWithoutScroll).toBe(true);
   });
 
-  test('handles portrait phone with spotlight without crushing tiles below readable minimum', () => {
+  test('handles portrait phone with spotlight by filling remaining portrait space cleanly', () => {
     const mobileSpotlight = computeStageLayout({
       stageWidth: 360,
       stageHeight: 560,
-      tileCount: 4,
+      tileCount: 3,
       hasSpotlight: true,
     });
-    expect(mobileSpotlight.spotlightMaxHeight).toBeGreaterThanOrEqual(140);
-    expect(mobileSpotlight.tileWidth).toBeGreaterThanOrEqual(112);
-    expect(mobileSpotlight.tileHeight).toBeGreaterThanOrEqual(92);
-    expect(mobileSpotlight.columns).toBe(2);
+    expect(mobileSpotlight.spotlightWidth).toBe(360);
+    // Remaining area after compact bottom strip is tall/portrait on a portrait phone!
+    expect(mobileSpotlight.spotlightHeight).toBeGreaterThan(360);
+    expect(mobileSpotlight.spotlightHeight).toBe(mobileSpotlight.spotlightMaxHeight);
+    expect(mobileSpotlight.tileWidth).toBeGreaterThanOrEqual(100);
+    expect(mobileSpotlight.tileHeight).toBeGreaterThanOrEqual(76);
+    expect(mobileSpotlight.columns).toBe(3);
+  });
+
+  test('fills entire stage in solo spotlight mode (no companion tiles)', () => {
+    const solo = computeStageLayout({
+      stageWidth: 390,
+      stageHeight: 620,
+      tileCount: 0,
+      hasSpotlight: true,
+    });
+    expect(solo.spotlightWidth).toBe(390);
+    expect(solo.spotlightHeight).toBe(620);
+  });
+
+  test('adapts optimal tile aspect ratio to portrait vs landscape devices', () => {
+    const portraitRatio = computeDeviceOptimalAspectRatio(360, 640);
+    const landscapeRatio = computeDeviceOptimalAspectRatio(1280, 640);
+    expect(portraitRatio).toBeLessThan(1);
+    expect(landscapeRatio).toBeGreaterThan(1.4);
+  });
+});
+
+describe('resolveSpotlightTarget', () => {
+  const candidates = [
+    { id: 'participant:local', kind: 'participant' as const, isLocal: true, speaking: false, hasVideo: true },
+    { id: 'participant:alice', kind: 'participant' as const, isLocal: false, speaking: false, hasVideo: true },
+    { id: 'participant:bob', kind: 'participant' as const, isLocal: false, speaking: true, hasVideo: false },
+  ];
+
+  test('tracks active speaker automatically in spotlight mode and remembers sticky speaker', () => {
+    const speaking = resolveSpotlightTarget({
+      layoutMode: 'spotlight',
+      candidates,
+      pinnedId: null,
+      tempFocusedId: null,
+      lastActiveSpeakerId: null,
+      tiledSpotlightMinimized: false,
+    });
+    expect(speaking.targetId).toBe('participant:bob');
+    expect(speaking.isPinned).toBe(false);
+    expect(speaking.nextLastActiveSpeakerId).toBe('participant:bob');
+
+    // When Bob stops talking, Bob stays sticky until someone else speaks.
+    const quiet = resolveSpotlightTarget({
+      layoutMode: 'spotlight',
+      candidates: candidates.map((c) => ({ ...c, speaking: false })),
+      pinnedId: null,
+      tempFocusedId: null,
+      lastActiveSpeakerId: speaking.nextLastActiveSpeakerId,
+      tiledSpotlightMinimized: false,
+    });
+    expect(quiet.targetId).toBe('participant:bob');
+  });
+
+  test('temporary focus shows clicked tile until cleared, while hard pin overrides temp focus and speakers', () => {
+    const temp = resolveSpotlightTarget({
+      layoutMode: 'spotlight',
+      candidates,
+      pinnedId: null,
+      tempFocusedId: 'participant:alice',
+      lastActiveSpeakerId: 'participant:bob',
+      tiledSpotlightMinimized: false,
+    });
+    expect(temp.targetId).toBe('participant:alice');
+    expect(temp.isTempFocused).toBe(true);
+    expect(temp.isPinned).toBe(false);
+
+    const pinned = resolveSpotlightTarget({
+      layoutMode: 'spotlight',
+      candidates,
+      pinnedId: 'participant:local',
+      tempFocusedId: 'participant:alice',
+      lastActiveSpeakerId: 'participant:bob',
+      tiledSpotlightMinimized: false,
+    });
+    expect(pinned.targetId).toBe('participant:local');
+    expect(pinned.isPinned).toBe(true);
+    expect(pinned.isTempFocused).toBe(false);
+  });
+
+  test('tiled mode only shows spotlight when pinned or screen sharing (unless minimized)', () => {
+    const tiledEmpty = resolveSpotlightTarget({
+      layoutMode: 'tiled',
+      candidates,
+      pinnedId: null,
+      tempFocusedId: 'participant:alice',
+      lastActiveSpeakerId: 'participant:bob',
+      tiledSpotlightMinimized: false,
+    });
+    expect(tiledEmpty.targetId).toBeNull();
+
+    const withScreen = resolveSpotlightTarget({
+      layoutMode: 'tiled',
+      candidates: [
+        { id: 'screen:alice:screen', kind: 'screen', isLocal: false, hasVideo: true },
+        ...candidates,
+      ],
+      pinnedId: null,
+      tempFocusedId: null,
+      lastActiveSpeakerId: null,
+      tiledSpotlightMinimized: false,
+    });
+    expect(withScreen.targetId).toBe('screen:alice:screen');
+
+    const minimized = resolveSpotlightTarget({
+      layoutMode: 'tiled',
+      candidates: [
+        { id: 'screen:alice:screen', kind: 'screen', isLocal: false, hasVideo: true },
+        ...candidates,
+      ],
+      pinnedId: null,
+      tempFocusedId: null,
+      lastActiveSpeakerId: null,
+      tiledSpotlightMinimized: true,
+    });
+    expect(minimized.targetId).toBeNull();
   });
 });

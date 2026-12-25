@@ -128,6 +128,7 @@ export interface VoiceChatLike {
   setMode(mode: VoiceTransmissionMode): void;
   setPushToTalkActive(active: boolean): void;
   setVadConfig(config: { threshold?: number; holdMs?: number }): void;
+  sampleVoiceActivity?(): number;
   setMasterVolume(volume: number): void;
   setOutputDevice?(deviceId: string): Promise<boolean>;
   setPeerAudio(clientId: string, settings: PeerAudioSettings): void;

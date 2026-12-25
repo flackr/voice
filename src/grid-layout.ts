@@ -1,3 +1,5 @@
+import type { LayoutMode } from './settings.ts';
+
 export interface TileLayoutInput {
   /** Available width for the tile grid in CSS pixels. */
   containerWidth: number;
@@ -7,7 +9,7 @@ export interface TileLayoutInput {
   count: number;
   /** Gap between tiles in CSS pixels. */
   gap?: number;
-  /** Target width / height aspect ratio of each tile (default 4 / 3). */
+  /** Explicit fixed width / height aspect ratio of each tile (omitted = device-adaptive). */
   aspectRatio?: number;
   /** Minimum readable tile width before falling back to scrolling. */
   minTileWidth?: number;
@@ -36,45 +38,242 @@ export interface StageLayoutInput {
   stageHeight: number;
   /** Total number of participant tiles in `.speaker-grid`. */
   tileCount: number;
-  /** Whether the spotlight video/screen-share panel is currently visible. */
+  /** Whether the spotlight video/speaker panel is currently visible. */
   hasSpotlight: boolean;
   /** Extra vertical space consumed by non-grid elements (hint, minimized bar, switcher). */
   reservedChromeHeight?: number;
 }
 
 export interface StageLayoutResult extends TileLayoutResult {
-  /** Recommended max-height for `.spotlight-frame` when spotlight is visible, else 0. */
+  /** Recommended width for `.spotlight-frame` when spotlight is visible, else 0. */
+  spotlightWidth: number;
+  /** Recommended height for `.spotlight-frame` when spotlight is visible, else 0. */
+  spotlightHeight: number;
+  /** Alias for spotlightHeight for callers reading the vertical spotlight budget. */
   spotlightMaxHeight: number;
 }
 
-const DEFAULT_ASPECT_RATIO = 4 / 3;
+export interface SpotlightCandidate {
+  id: string;
+  kind: 'screen' | 'participant';
+  isLocal?: boolean;
+  speaking?: boolean;
+  hasVideo?: boolean;
+}
+
+export interface SpotlightResolutionInput {
+  layoutMode: LayoutMode;
+  candidates: SpotlightCandidate[];
+  pinnedId: string | null;
+  tempFocusedId: string | null;
+  lastActiveSpeakerId: string | null;
+  tiledSpotlightMinimized: boolean;
+}
+
+export interface SpotlightResolutionResult {
+  targetId: string | null;
+  isPinned: boolean;
+  isTempFocused: boolean;
+  nextLastActiveSpeakerId: string | null;
+}
+
+const MIN_TILE_ASPECT = 0.68;
+const MAX_TILE_ASPECT = 16 / 9;
+const MAX_SPOTLIGHT_ASPECT = 21 / 9;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+/**
+ * Picks a device/viewport-friendly target tile aspect ratio based on the
+ * container's orientation so portrait phones get taller tiles and widescreen
+ * desktops get wider tiles.
+ */
+export function computeDeviceOptimalAspectRatio(
+  containerWidth: number,
+  containerHeight: number
+): number {
+  if (containerWidth <= 0 || containerHeight <= 0) {
+    return 4 / 3;
+  }
+  const containerAspect = containerWidth / containerHeight;
+  if (containerAspect < 1) {
+    // Portrait phone/tablet: stay portrait-leaning so tiles fill vertical space well.
+    return clamp(containerAspect * 1.15, MIN_TILE_ASPECT, 1.05);
+  }
+  // Landscape desktop/tablet: lean toward 4:3 .. 16:9 matching the viewport.
+  return clamp(containerAspect * 0.85, 1.15, MAX_TILE_ASPECT);
+}
+
+/**
+ * Resolves which candidate (screen share or participant) should occupy the
+ * large spotlight view, honoring hard-pin, temporary focus, screen shares,
+ * and sticky active-speaker selection.
+ */
+export function resolveSpotlightTarget(
+  input: SpotlightResolutionInput
+): SpotlightResolutionResult {
+  const byId = new Map<string, SpotlightCandidate>();
+  for (const c of input.candidates) {
+    byId.set(c.id, c);
+  }
+
+  // Track sticky active speaker among remote participants first.
+  const speakingRemote = input.candidates.find(
+    (c) => c.kind === 'participant' && !c.isLocal && c.speaking
+  );
+  let nextLastActiveSpeakerId: string | null = null;
+  if (speakingRemote) {
+    nextLastActiveSpeakerId = speakingRemote.id;
+  } else if (
+    input.lastActiveSpeakerId &&
+    byId.has(input.lastActiveSpeakerId)
+  ) {
+    nextLastActiveSpeakerId = input.lastActiveSpeakerId;
+  }
+
+  if (input.layoutMode === 'tiled') {
+    if (input.tiledSpotlightMinimized) {
+      return {
+        targetId: null,
+        isPinned: false,
+        isTempFocused: false,
+        nextLastActiveSpeakerId,
+      };
+    }
+    if (input.pinnedId && byId.has(input.pinnedId)) {
+      return {
+        targetId: input.pinnedId,
+        isPinned: true,
+        isTempFocused: false,
+        nextLastActiveSpeakerId,
+      };
+    }
+    const screen = input.candidates.find((c) => c.kind === 'screen');
+    if (screen) {
+      return {
+        targetId: screen.id,
+        isPinned: false,
+        isTempFocused: false,
+        nextLastActiveSpeakerId,
+      };
+    }
+    return {
+      targetId: null,
+      isPinned: false,
+      isTempFocused: false,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  // Spotlight layout mode:
+  // 1. Hard-pinned target stays locked even when clicking other tiles or someone else speaks.
+  if (input.pinnedId && byId.has(input.pinnedId)) {
+    return {
+      targetId: input.pinnedId,
+      isPinned: true,
+      isTempFocused: false,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  // 2. Temporarily focused target (set when tapping/clicking any tile in spotlight mode).
+  if (input.tempFocusedId && byId.has(input.tempFocusedId)) {
+    return {
+      targetId: input.tempFocusedId,
+      isPinned: false,
+      isTempFocused: true,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  // 3. Active screen share takes priority in auto spotlight.
+  const screen = input.candidates.find((c) => c.kind === 'screen');
+  if (screen) {
+    return {
+      targetId: screen.id,
+      isPinned: false,
+      isTempFocused: false,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  // 4. Current / sticky active remote speaker.
+  if (nextLastActiveSpeakerId && byId.has(nextLastActiveSpeakerId)) {
+    return {
+      targetId: nextLastActiveSpeakerId,
+      isPinned: false,
+      isTempFocused: false,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  // 5. Fallback: remote participant with video -> first remote participant -> local participant.
+  const remoteVideo = input.candidates.find(
+    (c) => c.kind === 'participant' && !c.isLocal && c.hasVideo
+  );
+  if (remoteVideo) {
+    return {
+      targetId: remoteVideo.id,
+      isPinned: false,
+      isTempFocused: false,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  const firstRemote = input.candidates.find(
+    (c) => c.kind === 'participant' && !c.isLocal
+  );
+  if (firstRemote) {
+    return {
+      targetId: firstRemote.id,
+      isPinned: false,
+      isTempFocused: false,
+      nextLastActiveSpeakerId,
+    };
+  }
+
+  const fallback = input.candidates[0] ?? null;
+  return {
+    targetId: fallback ? fallback.id : null,
+    isPinned: false,
+    isTempFocused: false,
+    nextLastActiveSpeakerId,
+  };
+}
 
 /**
  * Computes the optimal `(columns, rows, tileWidth, tileHeight)` for a grid of
  * participant tiles so they grow as large as possible to fill available space
- * in parallel, while shrinking gracefully when available space is reduced
- * (e.g. when spotlighting a speaker) and falling back to vertical scrolling if
- * there are too many tiles to fit at a readable minimum size.
+ * in parallel with device-appropriate aspect ratios, while shrinking gracefully
+ * when space is reduced and falling back to scrolling if too many tiles join.
  */
 export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
   const count = Math.max(0, Math.floor(input.count));
   const width = Math.max(0, input.containerWidth);
   const height = Math.max(0, input.containerHeight);
   const gap = Math.max(0, Math.round(input.gap ?? (width < 480 ? 10 : 14)));
-  const aspectRatio =
-    input.aspectRatio && input.aspectRatio > 0
-      ? input.aspectRatio
-      : DEFAULT_ASPECT_RATIO;
+  const fixedAspect =
+    input.aspectRatio && input.aspectRatio > 0 ? input.aspectRatio : null;
+  const targetAspect =
+    fixedAspect ?? computeDeviceOptimalAspectRatio(width, height);
 
-  const defaultMinW = width < 480 ? 124 : 148;
-  const defaultMinH = width < 480 ? 96 : 112;
+  const defaultMinW = width < 480 ? 116 : 148;
+  const defaultMinH = width < 480 ? 92 : 112;
   const minTileWidth = Math.max(
     64,
     Math.min(input.minTileWidth ?? defaultMinW, width || defaultMinW)
   );
   const minTileHeight = Math.max(56, input.minTileHeight ?? defaultMinH);
-  const maxTileWidth = Math.max(minTileWidth, input.maxTileWidth ?? 760);
-  const maxTileHeight = Math.max(minTileHeight, input.maxTileHeight ?? 570);
+  const maxTileWidth = Math.max(
+    minTileWidth,
+    input.maxTileWidth ?? Math.max(960, Math.floor(width))
+  );
+  const maxTileHeight = Math.max(
+    minTileHeight,
+    input.maxTileHeight ?? Math.max(680, Math.floor(height))
+  );
 
   if (count === 0) {
     return {
@@ -87,7 +286,6 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
     };
   }
 
-  // If the container hasn't been laid out yet (e.g. hidden view), return sensible defaults.
   if (width < 64 || height < 56) {
     return {
       columns: Math.min(count, 2),
@@ -100,12 +298,18 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
   }
 
   const preferHorizontal = width >= height;
+  // Allow adaptive tiles to flex within a pleasant aspect range biased toward
+  // the viewport orientation so tiles fill available space cleanly on both
+  // portrait phones and widescreen desktops.
+  const minAspect = fixedAspect ?? Math.max(MIN_TILE_ASPECT, targetAspect * 0.72);
+  const maxAspect = fixedAspect ?? Math.min(MAX_TILE_ASPECT, Math.max(1.38, targetAspect * 1.25));
 
   let best: {
     columns: number;
     rows: number;
     tileWidth: number;
     tileHeight: number;
+    score: number;
     area: number;
     emptySlots: number;
   } | null = null;
@@ -116,13 +320,13 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
     const availH = (height - gap * (rows - 1)) / rows;
     if (availW <= 0 || availH <= 0) continue;
 
-    // Fit the largest aspect-ratio-preserving tile inside (availW, availH),
-    // clamped by maxTileWidth / maxTileHeight.
-    let tileW = Math.min(availW, availH * aspectRatio, maxTileWidth);
-    let tileH = tileW / aspectRatio;
+    const cellAspect = fixedAspect ?? clamp(availW / availH, minAspect, maxAspect);
+
+    let tileW = Math.min(availW, availH * cellAspect, maxTileWidth);
+    let tileH = tileW / cellAspect;
     if (tileH > maxTileHeight) {
       tileH = maxTileHeight;
-      tileW = tileH * aspectRatio;
+      tileW = tileH * cellAspect;
     }
 
     tileW = Math.floor(tileW);
@@ -134,24 +338,45 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
 
     const area = tileW * tileH;
     const emptySlots = cols * rows - count;
+    // Slight preference for aspect ratios closer to targetAspect when areas are close.
+    const actualAspect = tileW / Math.max(1, tileH);
+    const aspectPenalty =
+      fixedAspect !== null
+        ? 0
+        : Math.abs(Math.log(actualAspect / targetAspect)) * 0.08;
+    const score = area * (1 - aspectPenalty);
 
     if (!best) {
-      best = { columns: cols, rows, tileWidth: tileW, tileHeight: tileH, area, emptySlots };
+      best = {
+        columns: cols,
+        rows,
+        tileWidth: tileW,
+        tileHeight: tileH,
+        score,
+        area,
+        emptySlots,
+      };
       continue;
     }
 
-    // Prefer strictly larger tile area; on ties (e.g. hitting maxTileWidth/Height),
-    // prefer fewer empty cells, then alignment matching container orientation.
-    const areaDiff = area - best.area;
+    const scoreDiff = score - best.score;
     const isBetter =
-      areaDiff > 0 ||
-      (areaDiff === 0 && emptySlots < best.emptySlots) ||
-      (areaDiff === 0 &&
+      scoreDiff > 1 ||
+      (Math.abs(scoreDiff) <= 1 && emptySlots < best.emptySlots) ||
+      (Math.abs(scoreDiff) <= 1 &&
         emptySlots === best.emptySlots &&
         (preferHorizontal ? cols > best.columns : cols < best.columns));
 
     if (isBetter) {
-      best = { columns: cols, rows, tileWidth: tileW, tileHeight: tileH, area, emptySlots };
+      best = {
+        columns: cols,
+        rows,
+        tileWidth: tileW,
+        tileHeight: tileH,
+        score,
+        area,
+        emptySlots,
+      };
     }
   }
 
@@ -167,7 +392,6 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
   }
 
   // Fallback: too many tiles to fit within containerHeight at minimum readable size.
-  // Pick the maximum columns that fit comfortably across width and let the grid scroll.
   const maxColsByWidth = Math.max(
     1,
     Math.floor((width + gap) / (minTileWidth + gap))
@@ -178,7 +402,7 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
   const tileWidth = Math.min(maxTileWidth, Math.max(minTileWidth, rawW));
   const tileHeight = Math.min(
     maxTileHeight,
-    Math.max(minTileHeight, Math.floor(tileWidth / aspectRatio))
+    Math.max(minTileHeight, Math.floor(tileWidth / targetAspect))
   );
 
   return {
@@ -192,8 +416,9 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
 }
 
 /**
- * Computes both the spotlight frame height budget and the speaker grid tile
- * layout from the available `.speaker-stage` dimensions.
+ * Computes both the spotlight frame dimensions (filling the remaining stage
+ * area with an aspect ratio close to the device/remaining space) and the
+ * speaker grid tile layout from the available `.speaker-stage` dimensions.
  */
 export function computeStageLayout(input: StageLayoutInput): StageLayoutResult {
   const stageWidth = Math.max(0, input.stageWidth);
@@ -210,60 +435,91 @@ export function computeStageLayout(input: StageLayoutInput): StageLayoutResult {
       containerHeight: gridHeight,
       count: tileCount,
       gap: compact ? 10 : 14,
-      aspectRatio: DEFAULT_ASPECT_RATIO,
-      minTileWidth: compact ? 124 : 148,
-      minTileHeight: compact ? 100 : 114,
-      maxTileWidth: 780,
-      maxTileHeight: 585,
+      minTileWidth: compact ? 120 : 148,
+      minTileHeight: compact ? 96 : 114,
+      maxTileWidth: Math.max(960, Math.floor(stageWidth)),
+      maxTileHeight: Math.max(680, Math.floor(gridHeight)),
     });
     return {
       ...layout,
+      spotlightWidth: 0,
+      spotlightHeight: 0,
       spotlightMaxHeight: 0,
     };
   }
 
-  // Spotlight active: allocate primary vertical budget to the spotlight frame
-  // while reserving space for the speaker tiles to shrink cleanly underneath.
-  const minSpotlightTileHeight = compact ? 92 : 102;
-  const minSpotlightTileWidth = compact ? 112 : 122;
-  const spotlightMaxWidth = Math.min(stageWidth, 1180);
-  const natural16x9Height = Math.floor((spotlightMaxWidth * 9) / 16);
+  const usableHeight = Math.max(140, stageHeight - reservedChrome);
 
-  // Reserve at least one row of compact speaker tiles + gap + chrome.
-  const maxAllowedSpotlightH = Math.max(
-    140,
-    stageHeight - minSpotlightTileHeight - stageGap - reservedChrome
-  );
-  const targetRatioCap = Math.floor(stageHeight * (stageWidth >= stageHeight ? 0.66 : 0.48));
-  const spotlightMaxHeight = Math.max(
-    140,
-    Math.min(maxAllowedSpotlightH, Math.max(180, targetRatioCap))
-  );
-  const effectiveSpotlightHeight = Math.min(
-    spotlightMaxHeight,
-    natural16x9Height
-  );
+  // Solo spotlight (no companion tiles): let the spotlight fill the entire stage.
+  if (tileCount === 0) {
+    const spotlightHeight = Math.floor(usableHeight);
+    const spotlightWidth = Math.floor(
+      Math.min(stageWidth, spotlightHeight * MAX_SPOTLIGHT_ASPECT)
+    );
+    return {
+      columns: 1,
+      rows: 0,
+      tileWidth: compact ? 112 : 128,
+      tileHeight: compact ? 88 : 96,
+      gap: compact ? 8 : 12,
+      fitsWithoutScroll: true,
+      spotlightWidth,
+      spotlightHeight,
+      spotlightMaxHeight: spotlightHeight,
+    };
+  }
 
-  const remainingHeight = Math.max(
-    minSpotlightTileHeight,
-    stageHeight - effectiveSpotlightHeight - stageGap - reservedChrome
+  // Spotlight with companion small tiles underneath:
+  // Reserve a compact strip for small tiles, then size the spotlight frame to
+  // fill the remaining stage area (naturally matching the device's aspect ratio).
+  const isPortrait = stageHeight > stageWidth;
+  const minSmallTileWidth = compact ? 100 : 118;
+  const minSmallTileHeight = compact ? 76 : 86;
+  const maxSmallTileHeight = compact ? 110 : 132;
+  const maxSmallTileWidth = compact ? 168 : 220;
+
+  // Give small tiles up to ~28% (landscape) or ~26% (portrait) of usable height,
+  // while guaranteeing at least one readable row of small tiles.
+  const stripBudget = Math.max(
+    minSmallTileHeight,
+    Math.min(
+      Math.floor(usableHeight * (isPortrait ? 0.26 : 0.28)),
+      maxSmallTileHeight * 2 + (compact ? 8 : 12)
+    )
   );
 
   const layout = computeTileLayout({
     containerWidth: stageWidth,
-    containerHeight: remainingHeight,
+    containerHeight: stripBudget,
     count: tileCount,
     gap: compact ? 8 : 12,
-    aspectRatio: DEFAULT_ASPECT_RATIO,
-    minTileWidth: minSpotlightTileWidth,
-    minTileHeight: minSpotlightTileHeight,
-    // Keep spotlight-companion tiles appropriately subordinate to the spotlight.
-    maxTileWidth: compact ? 220 : 280,
-    maxTileHeight: compact ? 165 : 210,
+    aspectRatio: isPortrait ? 1.15 : 4 / 3,
+    minTileWidth: minSmallTileWidth,
+    minTileHeight: minSmallTileHeight,
+    maxTileWidth: maxSmallTileWidth,
+    maxTileHeight: maxSmallTileHeight,
   });
+
+  // Actual height consumed by the small tile strip (capped if scrollable so spotlight stays large).
+  const rawStripHeight =
+    layout.rows * layout.tileHeight + Math.max(0, layout.rows - 1) * layout.gap;
+  const effectiveStripHeight = layout.fitsWithoutScroll
+    ? rawStripHeight
+    : stripBudget;
+
+  const spotlightHeight = Math.max(
+    140,
+    Math.floor(usableHeight - effectiveStripHeight - stageGap)
+  );
+  const spotlightWidth = Math.max(
+    160,
+    Math.floor(Math.min(stageWidth, spotlightHeight * MAX_SPOTLIGHT_ASPECT))
+  );
 
   return {
     ...layout,
-    spotlightMaxHeight,
+    spotlightWidth,
+    spotlightHeight,
+    spotlightMaxHeight: spotlightHeight,
   };
 }

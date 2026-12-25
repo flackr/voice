@@ -31,6 +31,7 @@ describe('SettingsStore & audio curves', () => {
 
     store1.update({
       theme: 'light',
+      layoutMode: 'spotlight',
       mode: 'push-to-talk',
       pttKey: 'KeyV',
       vadThreshold: 0.04,
@@ -50,6 +51,7 @@ describe('SettingsStore & audio curves', () => {
     const store2 = new SettingsStore(storage);
     const loaded = store2.get();
     expect(loaded.theme).toBe('light');
+    expect(loaded.layoutMode).toBe('spotlight');
     expect(loaded.mode).toBe('push-to-talk');
     expect(loaded.pttKey).toBe('KeyV');
     expect(loaded.vadThreshold).toBe(0.04);
@@ -79,6 +81,7 @@ describe('SettingsStore & audio curves', () => {
       'lobby-voice:settings:v1',
       JSON.stringify({
         theme: 'neon',
+        layoutMode: 'cascade',
         mode: 'invalid-mode',
         defaultVisibility: 'public',
         vadThreshold: 99,
@@ -93,6 +96,7 @@ describe('SettingsStore & audio curves', () => {
     const store = new SettingsStore(storage);
     const s = store.get();
     expect(s.theme).toBe('system');
+    expect(s.layoutMode).toBe('tiled');
     expect(s.mode).toBe('voice-activity');
     expect(s.defaultVisibility).toBe('friends');
     expect(s.vadThreshold).toBeLessThanOrEqual(0.35);

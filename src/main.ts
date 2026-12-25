@@ -1,5 +1,9 @@
 import { acquireAudioInputStream } from './audio-input.ts';
-import { computeStageLayout } from './grid-layout.ts';
+import {
+  computeStageLayout,
+  resolveSpotlightTarget,
+  type SpotlightCandidate,
+} from './grid-layout.ts';
 import {
   addFriendByInput,
   closeRoomById,
@@ -26,6 +30,7 @@ import {
   rmsToMeterPercent,
   SettingsStore,
   type CreatableRoomVisibility,
+  type LayoutMode,
   type ThemePreference,
   type VoiceAppSettings,
 } from './settings.ts';
@@ -74,8 +79,14 @@ class VoiceApp {
   #fallbackVideoMedia: VideoMediaManager | null = null;
   #videoStreams: ActiveVideoStream[] = [];
   #videoElements: Map<string, HTMLVideoElement> = new Map();
-  #pinnedStreamKey: string | null = null;
-  #spotlightMinimized: boolean = false;
+  #videoFitByKey: Map<string, 'cover' | 'contain'> = new Map();
+  #pinnedSpotlightId: string | null = null;
+  #tempSpotlightId: string | null = null;
+  #lastActiveSpeakerId: string | null = null;
+  #tiledSpotlightMinimized: boolean = false;
+  #revealedTileKey: string | null = null;
+  #spotlightControlsRevealed: boolean = false;
+  #micMeterTimerId: number | null = null;
   #chatMessages: ChatMessageEntry[] = [];
   #seenChatIds: Set<string> = new Set();
   #unreadChatCount: number = 0;
@@ -121,6 +132,7 @@ class VoiceApp {
     this.#bindViewportSync();
     this.#bindEvents();
     this.#syncSettingsUi(this.#settings.get());
+    this.#syncLayoutMenuUi();
     this.#syncVisibilityButtons();
     this.#updateAuthInviteBanner();
     this.#registerServiceWorker();
@@ -695,8 +707,13 @@ class VoiceApp {
       this.#activeRoom = room;
       this.#appliedPeerAudioKeys.clear();
       this.#receiveOnlyMode = false;
-      this.#pinnedStreamKey = null;
-      this.#spotlightMinimized = false;
+      this.#pinnedSpotlightId = null;
+      this.#tempSpotlightId = null;
+      this.#lastActiveSpeakerId = null;
+      this.#tiledSpotlightMinimized = false;
+      this.#revealedTileKey = null;
+      this.#spotlightControlsRevealed = false;
+      this.#videoFitByKey.clear();
       this.#chatMessages = [];
       this.#seenChatIds.clear();
       this.#unreadChatCount = 0;
@@ -759,6 +776,7 @@ class VoiceApp {
         }),
         room.voice.on('statechange', () => {
           this.#syncRoomDock();
+          this.#renderSpotlight();
           this.#renderSpeakerGrid();
         }),
         room.voice.on('level', (level, speaking) => {
@@ -808,6 +826,7 @@ class VoiceApp {
   }
 
   #releaseRoomAudioStream(): void {
+    this.#stopMicMeterPolling();
     if (this.#roomAudioStream) {
       for (const track of this.#roomAudioStream.getTracks()) {
         track.stop();
@@ -941,6 +960,7 @@ class VoiceApp {
   }
 
   #cleanupRoomState(): void {
+    this.#stopMicMeterPolling();
     this.#releaseRoomAudioStream();
     for (const unsub of this.#unsubRoom) {
       unsub();
@@ -957,8 +977,14 @@ class VoiceApp {
       video.srcObject = null;
     }
     this.#videoElements.clear();
-    this.#pinnedStreamKey = null;
-    this.#spotlightMinimized = false;
+    this.#videoFitByKey.clear();
+    this.#pinnedSpotlightId = null;
+    this.#tempSpotlightId = null;
+    this.#lastActiveSpeakerId = null;
+    this.#tiledSpotlightMinimized = false;
+    this.#revealedTileKey = null;
+    this.#spotlightControlsRevealed = false;
+    this.#closeLayoutMenu();
     this.#chatMessages = [];
     this.#seenChatIds.clear();
     this.#unreadChatCount = 0;
@@ -1006,24 +1032,41 @@ class VoiceApp {
         video.pause();
         video.srcObject = null;
         this.#videoElements.delete(key);
+        this.#videoFitByKey.delete(key);
       }
     }
 
-    // Auto-spotlight any newly started screen share.
+    // Auto-spotlight any newly started screen share (unless user hard-pinned something in spotlight mode).
     const newScreen = streams.find(
       (s) => s.kind === 'screen' && !prevScreenKeys.has(s.key)
     );
     if (newScreen) {
-      this.#pinnedStreamKey = newScreen.key;
-      this.#spotlightMinimized = false;
-    } else if (
-      this.#pinnedStreamKey &&
-      !activeKeys.has(this.#pinnedStreamKey)
-    ) {
-      // Previously pinned stream ended: fall back to another screen share if any.
-      const fallbackScreen = streams.find((s) => s.kind === 'screen');
-      this.#pinnedStreamKey = fallbackScreen ? fallbackScreen.key : null;
-      this.#spotlightMinimized = false;
+      this.#tiledSpotlightMinimized = false;
+      if (!this.#pinnedSpotlightId) {
+        this.#tempSpotlightId = null;
+      }
+      if (this.#settings.get().layoutMode === 'tiled') {
+        this.#pinnedSpotlightId = `screen:${newScreen.key}`;
+      }
+    } else {
+      const clearIfStoppedScreen = (id: string | null): string | null => {
+        if (!id || !id.startsWith('screen:')) return id;
+        const streamKey = id.slice('screen:'.length);
+        return activeKeys.has(streamKey) ? id : null;
+      };
+      this.#pinnedSpotlightId = clearIfStoppedScreen(this.#pinnedSpotlightId);
+      this.#tempSpotlightId = clearIfStoppedScreen(this.#tempSpotlightId);
+      if (
+        this.#settings.get().layoutMode === 'tiled' &&
+        this.#pinnedSpotlightId?.startsWith('participant:')
+      ) {
+        // In tiled mode, a spotlighted camera tile is released if that camera stopped.
+        const who = this.#pinnedSpotlightId.slice('participant:'.length);
+        const camKey = who === 'local' ? 'local:camera' : `${who}:camera`;
+        if (!activeKeys.has(camKey)) {
+          this.#pinnedSpotlightId = null;
+        }
+      }
     }
 
     this.#syncRoomDock();
@@ -1070,6 +1113,10 @@ class VoiceApp {
       this.#videoMedia?.facingMode === 'user';
     video.classList.toggle('mirrored', shouldMirror);
 
+    const fit = this.#getVideoFit(stream);
+    video.classList.toggle('fit-contain', fit === 'contain');
+    video.classList.toggle('fit-cover', fit === 'cover');
+
     // Local previews and camera videos are always muted (voice audio goes through room.voice).
     // Remote screen shares with system/tab audio obey masterVolume * peer volume & peer mute.
     if (stream.isLocal || stream.kind === 'camera' || !stream.hasAudio) {
@@ -1103,15 +1150,207 @@ class VoiceApp {
     }
   }
 
-  #getSpotlightStream(): ActiveVideoStream | null {
-    if (this.#spotlightMinimized) return null;
-    if (this.#pinnedStreamKey) {
-      const pinned = this.#videoStreams.find(
-        (s) => s.key === this.#pinnedStreamKey
-      );
-      if (pinned) return pinned;
+  #getVideoFit(stream: ActiveVideoStream): 'cover' | 'contain' {
+    return (
+      this.#videoFitByKey.get(stream.key) ??
+      (stream.kind === 'screen' ? 'contain' : 'cover')
+    );
+  }
+
+  #toggleVideoFit(stream: ActiveVideoStream): void {
+    const next = this.#getVideoFit(stream) === 'cover' ? 'contain' : 'cover';
+    this.#videoFitByKey.set(stream.key, next);
+    const video = this.#videoElements.get(stream.key);
+    if (video) {
+      video.classList.toggle('fit-contain', next === 'contain');
+      video.classList.toggle('fit-cover', next === 'cover');
     }
-    return this.#videoStreams.find((s) => s.kind === 'screen') ?? null;
+    this.#renderSpotlight();
+    this.#renderSpeakerGrid();
+  }
+
+  #createFramingIconSvg(fit: 'cover' | 'contain'): string {
+    if (fit === 'contain') {
+      // Currently showing full video (contain) -> icon suggests expanding to fill (cover)
+      return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+    }
+    // Currently cropped to fill (cover) -> icon suggests fitting full video inside frame (contain)
+    return `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg>`;
+  }
+
+  #syncLayoutMenuUi(): void {
+    const mode = this.#settings.get().layoutMode;
+    const btn = el('btn-layout-menu');
+    btn.classList.toggle('is-active', mode === 'spotlight');
+    btn.title =
+      mode === 'spotlight'
+        ? 'Layout: Spotlight (click to change)'
+        : 'Layout: Tiled (click to change)';
+    for (const opt of document.querySelectorAll<HTMLButtonElement>(
+      '#layout-menu .layout-option'
+    )) {
+      const isSelected = opt.dataset.layout === mode;
+      opt.classList.toggle('active', isSelected);
+      opt.setAttribute('aria-checked', String(isSelected));
+    }
+  }
+
+  #toggleLayoutMenu(): void {
+    const menu = el('layout-menu');
+    const isHidden = menu.classList.toggle('hidden');
+    el('btn-layout-menu').setAttribute('aria-expanded', String(!isHidden));
+  }
+
+  #closeLayoutMenu(): void {
+    const menu = document.getElementById('layout-menu');
+    if (menu && !menu.classList.contains('hidden')) {
+      menu.classList.add('hidden');
+      document
+        .getElementById('btn-layout-menu')
+        ?.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  #setLayoutMode(mode: LayoutMode): void {
+    this.#settings.update({ layoutMode: mode });
+    this.#tempSpotlightId = null;
+    this.#tiledSpotlightMinimized = false;
+    this.#revealedTileKey = null;
+    this.#spotlightControlsRevealed = false;
+    this.#closeLayoutMenu();
+    this.#syncLayoutMenuUi();
+    this.#renderSpotlight();
+    this.#renderSpeakerGrid();
+  }
+
+  #resolveCurrentSpotlight(): {
+    targetId: string | null;
+    isPinned: boolean;
+    isTempFocused: boolean;
+    screenStream: ActiveVideoStream | null;
+    videoStream: ActiveVideoStream | null;
+    participant: VoicePeerState | null;
+    isLocal: boolean;
+    speaking: boolean;
+    label: string;
+  } {
+    const room = this.#activeRoom;
+    const layoutMode = this.#settings.get().layoutMode;
+
+    const cameraByKey = new Map<string, ActiveVideoStream>();
+    const screenByKey = new Map<string, ActiveVideoStream>();
+    for (const s of this.#videoStreams) {
+      if (s.kind === 'camera') cameraByKey.set(s.key, s);
+      if (s.kind === 'screen') screenByKey.set(s.key, s);
+    }
+
+    const candidates: SpotlightCandidate[] = [];
+    for (const s of screenByKey.values()) {
+      candidates.push({
+        id: `screen:${s.key}`,
+        kind: 'screen',
+        isLocal: s.isLocal,
+        hasVideo: true,
+      });
+    }
+    if (room && this.#auth) {
+      const localSpeaking = room.voice.connected && room.voice.isSpeaking;
+      candidates.push({
+        id: 'participant:local',
+        kind: 'participant',
+        isLocal: true,
+        speaking: localSpeaking,
+        hasVideo: cameraByKey.has('local:camera'),
+      });
+      for (const peer of this.#participants) {
+        candidates.push({
+          id: `participant:${peer.clientId}`,
+          kind: 'participant',
+          isLocal: false,
+          speaking: peer.voiceJoined && peer.speaking && !peer.muted,
+          hasVideo: cameraByKey.has(`${peer.clientId}:camera`),
+        });
+      }
+    }
+
+    const resolved = resolveSpotlightTarget({
+      layoutMode,
+      candidates,
+      pinnedId: this.#pinnedSpotlightId,
+      tempFocusedId: this.#tempSpotlightId,
+      lastActiveSpeakerId: this.#lastActiveSpeakerId,
+      tiledSpotlightMinimized: this.#tiledSpotlightMinimized,
+    });
+    this.#lastActiveSpeakerId = resolved.nextLastActiveSpeakerId;
+
+    if (!resolved.targetId) {
+      return {
+        targetId: null,
+        isPinned: false,
+        isTempFocused: false,
+        screenStream: null,
+        videoStream: null,
+        participant: null,
+        isLocal: false,
+        speaking: false,
+        label: '',
+      };
+    }
+
+    if (resolved.targetId.startsWith('screen:')) {
+      const streamKey = resolved.targetId.slice('screen:'.length);
+      const screenStream = screenByKey.get(streamKey) ?? null;
+      return {
+        targetId: resolved.targetId,
+        isPinned: resolved.isPinned,
+        isTempFocused: resolved.isTempFocused,
+        screenStream,
+        videoStream: screenStream,
+        participant: screenStream && !screenStream.isLocal
+          ? (this.#participants.find(
+              (p) => p.clientId === screenStream.ownerClientId
+            ) ?? null)
+          : null,
+        isLocal: Boolean(screenStream?.isLocal),
+        speaking: false,
+        label: screenStream ? this.#getStreamLabel(screenStream) : 'Screen Share',
+      };
+    }
+
+    if (resolved.targetId === 'participant:local') {
+      const localCam = cameraByKey.get('local:camera') ?? null;
+      const localSpeaking = Boolean(room?.voice.connected && room.voice.isSpeaking);
+      return {
+        targetId: resolved.targetId,
+        isPinned: resolved.isPinned,
+        isTempFocused: resolved.isTempFocused,
+        screenStream: null,
+        videoStream: localCam,
+        participant: null,
+        isLocal: true,
+        speaking: localSpeaking,
+        label: `${this.#auth?.user.alias || 'You'} (You)`,
+      };
+    }
+
+    const clientId = resolved.targetId.slice('participant:'.length);
+    const peer =
+      this.#participants.find((p) => p.clientId === clientId) ?? null;
+    const peerCam = cameraByKey.get(`${clientId}:camera`) ?? null;
+    const peerSpeaking = Boolean(
+      peer && peer.voiceJoined && peer.speaking && !peer.muted
+    );
+    return {
+      targetId: resolved.targetId,
+      isPinned: resolved.isPinned,
+      isTempFocused: resolved.isTempFocused,
+      screenStream: null,
+      videoStream: peerCam,
+      participant: peer,
+      isLocal: false,
+      speaking: peerSpeaking,
+      label: peer?.alias || peer?.username || 'Participant',
+    };
   }
 
   #exitSpotlightFullscreenIfActive(): void {
@@ -1151,20 +1390,25 @@ class VoiceApp {
 
   #renderSpotlight(): void {
     const stage = el('spotlight-stage');
+    const frame = el('spotlight-frame');
     const host = el('spotlight-video-host');
+    const avatarHost = el('spotlight-avatar-host');
     const switcher = el('spotlight-switcher');
     const minimizedBar = el('minimized-shares');
 
-    const spotlight = this.#getSpotlightStream();
+    const layoutMode = this.#settings.get().layoutMode;
+    const spotlight = this.#resolveCurrentSpotlight();
     const screenShares = this.#videoStreams.filter((s) => s.kind === 'screen');
 
-    if (!spotlight) {
+    if (!spotlight.targetId) {
       this.#exitSpotlightFullscreenIfActive();
       this.#exitPipIfTarget(host);
       stage.classList.add('hidden');
       host.innerHTML = '';
+      avatarHost.innerHTML = '';
+      avatarHost.classList.add('hidden');
 
-      // Show restore pills if any screen shares are active while minimized.
+      // Show restore pills if any screen shares are active while minimized in tiled mode.
       if (screenShares.length > 0) {
         minimizedBar.innerHTML = '';
         for (const share of screenShares) {
@@ -1174,8 +1418,8 @@ class VoiceApp {
           btn.innerHTML = `<span class="share-chip-dot"></span>`;
           btn.appendChild(document.createTextNode(`View ${this.#getStreamLabel(share)}`));
           btn.addEventListener('click', () => {
-            this.#pinnedStreamKey = share.key;
-            this.#spotlightMinimized = false;
+            this.#pinnedSpotlightId = `screen:${share.key}`;
+            this.#tiledSpotlightMinimized = false;
             this.#renderSpotlight();
             this.#renderSpeakerGrid();
           });
@@ -1193,34 +1437,148 @@ class VoiceApp {
     minimizedBar.classList.add('hidden');
     minimizedBar.innerHTML = '';
     stage.classList.remove('hidden');
-    el('spotlight-label').textContent = this.#getStreamLabel(spotlight);
 
-    const video = this.#getOrCreateVideoElement(spotlight);
-    if (video.parentElement !== host) {
+    const hasVideo = Boolean(spotlight.videoStream);
+    frame.classList.toggle('has-video', hasVideo);
+    frame.classList.toggle('speaking', spotlight.speaking);
+    frame.classList.toggle('controls-visible', this.#spotlightControlsRevealed);
+
+    el('spotlight-label').textContent = spotlight.label;
+    el('spotlight-pin-indicator').classList.toggle('hidden', !spotlight.isPinned);
+
+    if (spotlight.videoStream) {
+      avatarHost.classList.add('hidden');
+      avatarHost.innerHTML = '';
+      host.classList.remove('hidden');
+      const video = this.#getOrCreateVideoElement(spotlight.videoStream);
+      if (video.parentElement !== host) {
+        host.innerHTML = '';
+        host.appendChild(video);
+      }
+    } else {
+      this.#exitSpotlightFullscreenIfActive();
+      this.#exitPipIfTarget(host);
       host.innerHTML = '';
-      host.appendChild(video);
+      host.classList.add('hidden');
+      avatarHost.innerHTML = '';
+      avatarHost.classList.remove('hidden');
+
+      const avatarWrap = document.createElement('div');
+      avatarWrap.className = 'avatar-wrap';
+      const room = this.#activeRoom;
+      if (spotlight.isLocal && this.#auth) {
+        avatarWrap.appendChild(
+          this.#createAvatarEl(this.#auth.user.alias, `u:${this.#auth.user.id}`)
+        );
+        const localMuted =
+          !room?.voice.connected || room.voice.muted || this.#receiveOnlyMode;
+        if (spotlight.speaking) {
+          avatarWrap.appendChild(this.#createSpeakingBars());
+        } else if (localMuted) {
+          const badge = document.createElement('span');
+          badge.className = 'tile-mute-badge';
+          badge.textContent = '🔇';
+          avatarWrap.appendChild(badge);
+        }
+      } else if (spotlight.participant) {
+        const peer = spotlight.participant;
+        avatarWrap.appendChild(
+          this.#createAvatarEl(
+            peer.alias || peer.username || peer.clientId,
+            getPeerStorageKey(peer)
+          )
+        );
+        if (spotlight.speaking) {
+          avatarWrap.appendChild(this.#createSpeakingBars());
+        } else if (peer.muted || peer.remoteMuted) {
+          const badge = document.createElement('span');
+          badge.className = 'tile-mute-badge';
+          badge.textContent = '🔇';
+          avatarWrap.appendChild(badge);
+        }
+      }
+      const nameEl = document.createElement('div');
+      nameEl.className = 'speaker-name';
+      nameEl.textContent = spotlight.label;
+      avatarHost.append(avatarWrap, nameEl);
     }
 
+    // Update overlay action buttons in spotlight view.
+    const pinBtn = el('btn-spotlight-pin');
+    pinBtn.classList.toggle('is-active', spotlight.isPinned);
+    pinBtn.setAttribute('aria-pressed', String(spotlight.isPinned));
+    pinBtn.title = spotlight.isPinned ? 'Unpin from spotlight' : 'Pin to spotlight';
+    pinBtn.setAttribute('aria-label', pinBtn.title);
+
+    const fitBtn = el('btn-spotlight-fit');
+    if (spotlight.videoStream) {
+      const fit = this.#getVideoFit(spotlight.videoStream);
+      fitBtn.classList.remove('hidden');
+      fitBtn.classList.toggle('is-active', fit === 'contain');
+      fitBtn.setAttribute('aria-pressed', String(fit === 'contain'));
+      fitBtn.title =
+        fit === 'contain'
+          ? 'Framing: Fit full video (click to fill frame)'
+          : 'Framing: Fill frame (click to fit full video)';
+      fitBtn.setAttribute('aria-label', fitBtn.title);
+      fitBtn.innerHTML = this.#createFramingIconSvg(fit);
+    } else {
+      fitBtn.classList.add('hidden');
+    }
+
+    const canFlipLocalCam = Boolean(
+      spotlight.videoStream &&
+        spotlight.videoStream.isLocal &&
+        spotlight.videoStream.kind === 'camera'
+    );
+    el('btn-spotlight-flip').classList.toggle('hidden', !canFlipLocalCam);
+
+    const hasRemotePeer = Boolean(!spotlight.isLocal && spotlight.participant);
+    el('btn-spotlight-peer').classList.toggle('hidden', !hasRemotePeer);
+
     const canPip =
+      hasVideo &&
       'pictureInPictureEnabled' in document &&
       Boolean(
         (document as Document & { pictureInPictureEnabled?: boolean })
           .pictureInPictureEnabled
       );
     el('btn-spotlight-pip').classList.toggle('hidden', !canPip);
+    el('btn-spotlight-fullscreen').classList.toggle('hidden', !hasVideo);
+    // Minimize button is only shown in Tiled layout mode (Spotlight mode always shows the spotlight view).
+    el('btn-spotlight-close').classList.toggle(
+      'hidden',
+      layoutMode === 'spotlight'
+    );
 
-    // Switcher pills when multiple streams can be spotlighted (e.g. multiple screen shares).
-    if (screenShares.length > 1) {
+    // Switcher pills when multiple screen shares exist, or when a screen share is
+    // active while another participant is spotlighted in Spotlight mode.
+    const showSwitcher =
+      screenShares.length > 1 ||
+      (screenShares.length === 1 &&
+        spotlight.targetId !== `screen:${screenShares[0].key}`);
+    if (showSwitcher) {
       switcher.innerHTML = '';
       for (const share of screenShares) {
+        const shareTargetId = `screen:${share.key}`;
         const chip = document.createElement('button');
         chip.type = 'button';
-        chip.className = `share-chip${share.key === spotlight.key ? ' active' : ''}`;
+        chip.className = `share-chip${shareTargetId === spotlight.targetId ? ' active' : ''}`;
         chip.innerHTML = `<span class="share-chip-dot"></span>`;
         chip.appendChild(document.createTextNode(this.#getStreamLabel(share)));
-        chip.addEventListener('click', () => {
-          this.#pinnedStreamKey = share.key;
-          this.#spotlightMinimized = false;
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (layoutMode === 'spotlight') {
+            if (this.#pinnedSpotlightId) {
+              this.#pinnedSpotlightId = shareTargetId;
+            } else {
+              this.#tempSpotlightId = shareTargetId;
+            }
+            this.#spotlightControlsRevealed = true;
+          } else {
+            this.#pinnedSpotlightId = shareTargetId;
+            this.#tiledSpotlightMinimized = false;
+          }
           this.#renderSpotlight();
           this.#renderSpeakerGrid();
         });
@@ -1444,7 +1802,8 @@ class VoiceApp {
     const grid = el('speaker-grid');
     grid.innerHTML = '';
 
-    const spotlight = this.#getSpotlightStream();
+    const layoutMode = this.#settings.get().layoutMode;
+    const spotlight = this.#resolveCurrentSpotlight();
     const cameraByKey = new Map<string, ActiveVideoStream>();
     for (const s of this.#videoStreams) {
       if (s.kind === 'camera') {
@@ -1456,141 +1815,232 @@ class VoiceApp {
     el('room-count-text').textContent =
       totalCount === 1 ? '1 in room' : `${totalCount} in room`;
 
-    // 1. Local user tile
-    const localTile = document.createElement('div');
-    const localSpeaking = room.voice.connected && room.voice.isSpeaking;
-    const localMuted =
-      !room.voice.connected || room.voice.muted || this.#receiveOnlyMode;
-    const localCam = cameraByKey.get('local:camera') ?? null;
-    const showLocalVideoInTile =
-      Boolean(localCam) && spotlight?.key !== 'local:camera';
+    const isSpotlightMode = layoutMode === 'spotlight';
 
-    localTile.className = `speaker-tile${localSpeaking ? ' speaking' : ''}${showLocalVideoInTile ? ' has-video' : ''}`;
-    localTile.setAttribute('role', 'listitem');
+    // 1. Local user tile (omitted from small strip when local user is in the Spotlight main view)
+    const localSpotlightId = 'participant:local';
+    if (!(isSpotlightMode && spotlight.targetId === localSpotlightId)) {
+      const localTile = document.createElement('div');
+      const localSpeaking = room.voice.connected && room.voice.isSpeaking;
+      const localMuted =
+        !room.voice.connected || room.voice.muted || this.#receiveOnlyMode;
+      const localCam = cameraByKey.get('local:camera') ?? null;
+      const showLocalVideoInTile =
+        Boolean(localCam) && spotlight.videoStream?.key !== 'local:camera';
+      const localTileKey = 'local';
+      const localControlsVisible =
+        showLocalVideoInTile && this.#revealedTileKey === localTileKey;
 
-    const localName = document.createElement('div');
-    localName.className = 'speaker-name';
-    localName.textContent = `${this.#auth.user.alias} (You)`;
-
-    const localBadges = document.createElement('div');
-    localBadges.className = 'speaker-badges';
-    const localPill = document.createElement('span');
-    if (!room.voice.connected) {
-      localPill.className = 'mini-pill';
-      localPill.textContent = 'Audio Off';
-    } else if (this.#receiveOnlyMode) {
-      localPill.className = 'mini-pill';
-      localPill.textContent = 'Listening';
-    } else if (room.voice.muted) {
-      localPill.className = 'mini-pill mini-pill-danger';
-      localPill.textContent = 'Muted';
-    } else if (localSpeaking) {
-      localPill.className = 'mini-pill mini-pill-speaking';
-      localPill.textContent = 'Speaking';
-    } else {
-      localPill.className = 'mini-pill mini-pill-accent';
-      localPill.textContent =
-        room.voice.mode === 'push-to-talk'
-          ? `PTT (${formatKeyCode(this.#settings.get().pttKey)})`
-          : room.voice.mode === 'open'
-            ? 'Open Mic'
-            : 'VAD Ready';
-    }
-    localBadges.appendChild(localPill);
-    if (localCam && spotlight?.key === 'local:camera') {
-      const sp = document.createElement('span');
-      sp.className = 'mini-pill mini-pill-accent';
-      sp.textContent = 'In Spotlight';
-      localBadges.appendChild(sp);
-    }
-
-    if (showLocalVideoInTile && localCam) {
-      const videoHost = document.createElement('div');
-      videoHost.className = 'tile-video-host';
-      videoHost.appendChild(this.#getOrCreateVideoElement(localCam));
-
-      const actions = document.createElement('div');
-      actions.className = 'tile-video-actions';
-
-      const flipBtn = document.createElement('button');
-      flipBtn.type = 'button';
-      flipBtn.className = 'tile-mini-btn';
-      flipBtn.title = 'Switch camera';
-      flipBtn.setAttribute('aria-label', 'Switch camera');
-      flipBtn.textContent = '↻';
-      flipBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        void this.#videoMedia?.flipCamera().catch((err) => {
-          this.#toast(
-            err instanceof Error ? err.message : 'Unable to switch camera.',
-            true
-          );
+      localTile.className = `speaker-tile${isSpotlightMode || showLocalVideoInTile ? ' selectable' : ''}${localSpeaking ? ' speaking' : ''}${showLocalVideoInTile ? ' has-video' : ''}${localControlsVisible ? ' controls-visible' : ''}`;
+      localTile.dataset.tileKey = localTileKey;
+      localTile.setAttribute('role', isSpotlightMode ? 'button' : 'listitem');
+      if (isSpotlightMode || showLocalVideoInTile) {
+        localTile.tabIndex = 0;
+        const onLocalTileActivate = () => {
+          if (isSpotlightMode && !this.#pinnedSpotlightId) {
+            this.#tempSpotlightId = localSpotlightId;
+            this.#spotlightControlsRevealed = true;
+            this.#revealedTileKey = null;
+            this.#renderSpotlight();
+            this.#renderSpeakerGrid();
+          } else if (showLocalVideoInTile) {
+            this.#revealedTileKey =
+              this.#revealedTileKey === localTileKey ? null : localTileKey;
+            localTile.classList.toggle(
+              'controls-visible',
+              this.#revealedTileKey === localTileKey
+            );
+          }
+        };
+        localTile.addEventListener('click', (e) => {
+          e.stopPropagation();
+          onLocalTileActivate();
         });
-      });
-
-      const pinBtn = document.createElement('button');
-      pinBtn.type = 'button';
-      pinBtn.className = 'tile-mini-btn';
-      pinBtn.title = 'Spotlight camera';
-      pinBtn.setAttribute('aria-label', 'Spotlight your camera');
-      pinBtn.textContent = '⤢';
-      pinBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.#pinnedStreamKey = localCam.key;
-        this.#spotlightMinimized = false;
-        this.#renderSpotlight();
-        this.#renderSpeakerGrid();
-      });
-
-      actions.append(flipBtn, pinBtn);
-
-      const footer = document.createElement('div');
-      footer.className = 'tile-video-footer';
-      footer.append(localName, localBadges);
-
-      localTile.append(videoHost, actions, footer);
-    } else {
-      const localAvatarWrap = document.createElement('div');
-      localAvatarWrap.className = 'avatar-wrap';
-      localAvatarWrap.appendChild(
-        this.#createAvatarEl(this.#auth.user.alias, `u:${this.#auth.user.id}`)
-      );
-      if (localSpeaking) {
-        localAvatarWrap.appendChild(this.#createSpeakingBars());
-      } else if (localMuted) {
-        const badge = document.createElement('span');
-        badge.className = 'tile-mute-badge';
-        badge.textContent = '🔇';
-        badge.title = this.#receiveOnlyMode ? 'Listen only' : 'Muted';
-        localAvatarWrap.appendChild(badge);
+        localTile.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLocalTileActivate();
+          }
+        });
       }
-      localTile.append(localAvatarWrap, localName, localBadges);
-    }
-    grid.appendChild(localTile);
 
-    // 2. Remote peer tiles
+      const localName = document.createElement('div');
+      localName.className = 'speaker-name';
+      localName.textContent = `${this.#auth.user.alias} (You)`;
+
+      const localBadges = document.createElement('div');
+      localBadges.className = 'speaker-badges';
+      let localStatusText = '';
+      let localStatusClass = 'mini-pill';
+      if (!room.voice.connected) {
+        localStatusText = 'Audio Off';
+      } else if (this.#receiveOnlyMode) {
+        localStatusText = 'Listening';
+      } else if (room.voice.muted) {
+        localStatusText = 'Muted';
+        localStatusClass = 'mini-pill mini-pill-danger';
+      } else if (localSpeaking) {
+        localStatusText = 'Speaking';
+        localStatusClass = 'mini-pill mini-pill-speaking';
+      } else if (room.voice.mode === 'push-to-talk') {
+        localStatusText = `PTT (${formatKeyCode(this.#settings.get().pttKey)})`;
+        localStatusClass = 'mini-pill mini-pill-accent';
+      } else if (room.voice.mode === 'open') {
+        localStatusText = 'Open Mic';
+        localStatusClass = 'mini-pill mini-pill-accent';
+      }
+      if (localStatusText) {
+        const localPill = document.createElement('span');
+        localPill.className = localStatusClass;
+        localPill.textContent = localStatusText;
+        localBadges.appendChild(localPill);
+      }
+      if (localCam && spotlight.videoStream?.key === 'local:camera') {
+        const sp = document.createElement('span');
+        sp.className = 'mini-pill mini-pill-accent';
+        sp.textContent = 'In Spotlight';
+        localBadges.appendChild(sp);
+      }
+
+      if (showLocalVideoInTile && localCam) {
+        const videoHost = document.createElement('div');
+        videoHost.className = 'tile-video-host';
+        videoHost.appendChild(this.#getOrCreateVideoElement(localCam));
+
+        const actions = document.createElement('div');
+        actions.className = 'tile-video-actions';
+
+        const fit = this.#getVideoFit(localCam);
+        const fitBtn = document.createElement('button');
+        fitBtn.type = 'button';
+        fitBtn.className = `tile-mini-btn${fit === 'contain' ? ' is-active' : ''}`;
+        fitBtn.title =
+          fit === 'contain'
+            ? 'Framing: Fit full video (click to fill frame)'
+            : 'Framing: Fill frame (click to fit full video)';
+        fitBtn.setAttribute('aria-label', fitBtn.title);
+        fitBtn.setAttribute('aria-pressed', String(fit === 'contain'));
+        fitBtn.innerHTML = this.#createFramingIconSvg(fit);
+        fitBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.#toggleVideoFit(localCam);
+        });
+
+        const flipBtn = document.createElement('button');
+        flipBtn.type = 'button';
+        flipBtn.className = 'tile-mini-btn';
+        flipBtn.title = 'Switch camera';
+        flipBtn.setAttribute('aria-label', 'Switch camera');
+        flipBtn.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.36 6.36L3 16"/><path d="M8 16H3v5"/></svg>`;
+        flipBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          void this.#videoMedia?.flipCamera().catch((err) => {
+            this.#toast(
+              err instanceof Error ? err.message : 'Unable to switch camera.',
+              true
+            );
+          });
+        });
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'tile-mini-btn';
+        pinBtn.title = 'Pin to spotlight';
+        pinBtn.setAttribute('aria-label', 'Pin your camera to spotlight');
+        pinBtn.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`;
+        pinBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.#pinnedSpotlightId = localSpotlightId;
+          this.#tempSpotlightId = null;
+          this.#tiledSpotlightMinimized = false;
+          this.#revealedTileKey = null;
+          this.#spotlightControlsRevealed = true;
+          this.#renderSpotlight();
+          this.#renderSpeakerGrid();
+        });
+
+        actions.append(fitBtn, flipBtn, pinBtn);
+
+        const footer = document.createElement('div');
+        footer.className = 'tile-video-footer';
+        footer.append(localName, localBadges);
+
+        localTile.append(videoHost, actions, footer);
+      } else {
+        const localAvatarWrap = document.createElement('div');
+        localAvatarWrap.className = 'avatar-wrap';
+        localAvatarWrap.appendChild(
+          this.#createAvatarEl(this.#auth.user.alias, `u:${this.#auth.user.id}`)
+        );
+        if (localSpeaking) {
+          localAvatarWrap.appendChild(this.#createSpeakingBars());
+        } else if (localMuted) {
+          const badge = document.createElement('span');
+          badge.className = 'tile-mute-badge';
+          badge.textContent = '🔇';
+          badge.title = this.#receiveOnlyMode ? 'Listen only' : 'Muted';
+          localAvatarWrap.appendChild(badge);
+        }
+        localTile.append(localAvatarWrap, localName, localBadges);
+      }
+      grid.appendChild(localTile);
+    }
+
+    // 2. Remote peer tiles (omitted from small strip when that peer is in the Spotlight main view)
     for (const peer of this.#participants) {
+      const peerSpotlightId = `participant:${peer.clientId}`;
+      if (isSpotlightMode && spotlight.targetId === peerSpotlightId) {
+        continue;
+      }
+
       const tile = document.createElement('div');
       const isSpeaking = peer.voiceJoined && peer.speaking && !peer.muted;
       const peerCamKey = `${peer.clientId}:camera`;
       const peerCam = cameraByKey.get(peerCamKey) ?? null;
       const showPeerVideoInTile =
-        Boolean(peerCam) && spotlight?.key !== peerCamKey;
+        Boolean(peerCam) && spotlight.videoStream?.key !== peerCamKey;
+      const peerTileKey = `peer:${peer.clientId}`;
+      const peerControlsVisible =
+        showPeerVideoInTile && this.#revealedTileKey === peerTileKey;
 
-      tile.className = `speaker-tile selectable${isSpeaking ? ' speaking' : ''}${peer.muted ? ' locally-muted' : ''}${showPeerVideoInTile ? ' has-video' : ''}`;
+      tile.className = `speaker-tile selectable${isSpeaking ? ' speaking' : ''}${peer.muted ? ' locally-muted' : ''}${showPeerVideoInTile ? ' has-video' : ''}${peerControlsVisible ? ' controls-visible' : ''}`;
+      tile.dataset.tileKey = peerTileKey;
       tile.setAttribute('role', 'button');
       tile.tabIndex = 0;
       tile.setAttribute(
         'aria-label',
         `${peer.alias || peer.username || 'Peer'}, volume ${formatVolumePercent(peer.volume)}`
       );
-      tile.addEventListener('click', () => {
-        this.#openPeerModal(peer.clientId);
+
+      const onPeerTileActivate = () => {
+        if (isSpotlightMode && !this.#pinnedSpotlightId) {
+          // Temporarily focus this participant in the large spotlight view.
+          this.#tempSpotlightId = peerSpotlightId;
+          this.#spotlightControlsRevealed = true;
+          this.#revealedTileKey = null;
+          this.#renderSpotlight();
+          this.#renderSpeakerGrid();
+        } else if (showPeerVideoInTile) {
+          // Reveal video tile action buttons on tap (hide if tapped again).
+          this.#revealedTileKey =
+            this.#revealedTileKey === peerTileKey ? null : peerTileKey;
+          tile.classList.toggle(
+            'controls-visible',
+            this.#revealedTileKey === peerTileKey
+          );
+        } else {
+          this.#openPeerModal(peer.clientId);
+        }
+      };
+
+      tile.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onPeerTileActivate();
       });
       tile.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          this.#openPeerModal(peer.clientId);
+          onPeerTileActivate();
         }
       });
 
@@ -1653,20 +2103,52 @@ class VoiceApp {
 
         const actions = document.createElement('div');
         actions.className = 'tile-video-actions';
+
+        const audioBtn = document.createElement('button');
+        audioBtn.type = 'button';
+        audioBtn.className = 'tile-mini-btn';
+        audioBtn.title = `Volume & options for ${nameEl.textContent}`;
+        audioBtn.setAttribute('aria-label', audioBtn.title);
+        audioBtn.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`;
+        audioBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.#openPeerModal(peer.clientId);
+        });
+
+        const fit = this.#getVideoFit(peerCam);
+        const fitBtn = document.createElement('button');
+        fitBtn.type = 'button';
+        fitBtn.className = `tile-mini-btn${fit === 'contain' ? ' is-active' : ''}`;
+        fitBtn.title =
+          fit === 'contain'
+            ? 'Framing: Fit full video (click to fill frame)'
+            : 'Framing: Fill frame (click to fit full video)';
+        fitBtn.setAttribute('aria-label', fitBtn.title);
+        fitBtn.setAttribute('aria-pressed', String(fit === 'contain'));
+        fitBtn.innerHTML = this.#createFramingIconSvg(fit);
+        fitBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.#toggleVideoFit(peerCam);
+        });
+
         const pinBtn = document.createElement('button');
         pinBtn.type = 'button';
         pinBtn.className = 'tile-mini-btn';
-        pinBtn.title = 'Spotlight video';
-        pinBtn.setAttribute('aria-label', `Spotlight ${nameEl.textContent}'s video`);
-        pinBtn.textContent = '⤢';
+        pinBtn.title = 'Pin to spotlight';
+        pinBtn.setAttribute('aria-label', `Pin ${nameEl.textContent}'s video to spotlight`);
+        pinBtn.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`;
         pinBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          this.#pinnedStreamKey = peerCam.key;
-          this.#spotlightMinimized = false;
+          this.#pinnedSpotlightId = peerSpotlightId;
+          this.#tempSpotlightId = null;
+          this.#tiledSpotlightMinimized = false;
+          this.#revealedTileKey = null;
+          this.#spotlightControlsRevealed = true;
           this.#renderSpotlight();
           this.#renderSpeakerGrid();
         });
-        actions.appendChild(pinBtn);
+
+        actions.append(audioBtn, fitBtn, pinBtn);
 
         const footer = document.createElement('div');
         footer.className = 'tile-video-footer';
@@ -1698,6 +2180,8 @@ class VoiceApp {
       grid.appendChild(tile);
     }
 
+    grid.classList.toggle('hidden', grid.children.length === 0);
+
     el('stage-hint').textContent =
       this.#participants.length === 0
         ? 'You are the only one here — tap Invite to bring friends in.'
@@ -1719,11 +2203,11 @@ class VoiceApp {
     const grid = el('speaker-grid');
     if (!stage) return;
 
-    const spotlight = this.#getSpotlightStream();
-    const hasSpotlight = Boolean(spotlight);
+    const spotlight = this.#resolveCurrentSpotlight();
+    const hasSpotlight = Boolean(spotlight.targetId);
     stage.classList.toggle('has-spotlight', hasSpotlight);
 
-    const tileCount = grid.children.length || 1 + this.#participants.length;
+    const tileCount = grid.children.length;
     const stageStyles = window.getComputedStyle(stage);
     const padX =
       (parseFloat(stageStyles.paddingLeft) || 0) +
@@ -1766,13 +2250,12 @@ class VoiceApp {
       reservedChromeHeight,
     });
 
-    if (hasSpotlight && layout.spotlightMaxHeight > 0) {
-      stage.style.setProperty(
-        '--spotlight-max-h',
-        `${layout.spotlightMaxHeight}px`
-      );
+    if (hasSpotlight && layout.spotlightHeight > 0) {
+      stage.style.setProperty('--spotlight-w', `${layout.spotlightWidth}px`);
+      stage.style.setProperty('--spotlight-h', `${layout.spotlightHeight}px`);
     } else {
-      stage.style.removeProperty('--spotlight-max-h');
+      stage.style.removeProperty('--spotlight-w');
+      stage.style.removeProperty('--spotlight-h');
     }
 
     grid.style.setProperty('--grid-cols', String(layout.columns));
@@ -1790,7 +2273,32 @@ class VoiceApp {
     return span;
   }
 
+  #syncMicMeterPolling(): void {
+    const room = this.#activeRoom;
+    const shouldPoll =
+      Boolean(room?.voice.connected) &&
+      !this.#receiveOnlyMode &&
+      room?.voice.mode !== 'voice-activity' &&
+      typeof room?.voice.sampleVoiceActivity === 'function';
+
+    if (shouldPoll && this.#micMeterTimerId === null) {
+      this.#micMeterTimerId = window.setInterval(() => {
+        this.#activeRoom?.voice.sampleVoiceActivity?.();
+      }, 50);
+    } else if (!shouldPoll && this.#micMeterTimerId !== null) {
+      this.#stopMicMeterPolling();
+    }
+  }
+
+  #stopMicMeterPolling(): void {
+    if (this.#micMeterTimerId !== null) {
+      window.clearInterval(this.#micMeterTimerId);
+      this.#micMeterTimerId = null;
+    }
+  }
+
   #syncRoomDock(): void {
+    this.#syncMicMeterPolling();
     const room = this.#activeRoom;
     const settings = this.#settings.get();
     const connected = Boolean(room?.voice.connected);
@@ -2009,6 +2517,7 @@ class VoiceApp {
 
   #syncSettingsUi(s: VoiceAppSettings): void {
     this.#applyTheme(s.theme);
+    this.#syncLayoutMenuUi();
 
     for (const btn of document.querySelectorAll<HTMLButtonElement>(
       '.theme-row .seg-btn[data-theme-choice]'
@@ -2272,7 +2781,6 @@ class VoiceApp {
         (d) => d.kind === 'videoinput' && d.deviceId
       );
       this.#renderDeviceSelects();
-      this.#syncSpeakerToggleButton();
     } catch {
       // Ignore enumerateDevices errors when permissions are restricted.
     }
@@ -2349,23 +2857,6 @@ class VoiceApp {
     }
   }
 
-  #syncSpeakerToggleButton(): void {
-    const btn = el('btn-speaker-toggle');
-    const usableOutputs = this.#audioOutputs.filter(
-      (d) => d.deviceId && d.deviceId !== 'default'
-    );
-    const canSwitch =
-      this.#supportsAudioOutputSelection() && usableOutputs.length > 0;
-    btn.classList.toggle('hidden', !canSwitch);
-
-    const activeId = this.#settings.get().audioOutputId;
-    const activeDev = usableOutputs.find((d) => d.deviceId === activeId);
-    btn.classList.toggle('is-active', Boolean(activeId));
-    btn.title = activeDev
-      ? `Audio Output: ${activeDev.label || 'Custom'} (tap to switch)`
-      : 'Audio Output: System Default (tap to switch to speakerphone)';
-  }
-
   async #applyAudioOutputDevice(deviceId: string): Promise<void> {
     if (this.#activeRoom?.voice.setOutputDevice) {
       await this.#activeRoom.voice.setOutputDevice(deviceId);
@@ -2383,40 +2874,6 @@ class VoiceApp {
     if (this.#selfTest.running) {
       this.#selfTest.updateConfig({ outputDeviceId: deviceId });
     }
-    this.#syncSpeakerToggleButton();
-  }
-
-  async #cycleAudioOutput(): Promise<void> {
-    const usable = this.#audioOutputs.filter(
-      (d) => d.deviceId && d.deviceId !== 'default'
-    );
-    if (usable.length === 0) return;
-
-    const currentId = this.#settings.get().audioOutputId;
-    const options: Array<{ id: string; label: string }> = [
-      { id: '', label: 'System Default' },
-      ...usable.map((d, i) => ({
-        id: d.deviceId,
-        label: d.label || `Speaker ${i + 1}`,
-      })),
-    ];
-
-    // If currently on System Default and a Speakerphone device exists, jump straight to it!
-    const speakerOption = options.find((o) =>
-      /speaker/i.test(o.label)
-    );
-    let next: { id: string; label: string };
-    if (!currentId && speakerOption) {
-      next = speakerOption;
-    } else {
-      const curIdx = options.findIndex((o) => o.id === currentId);
-      next = options[(curIdx + 1) % options.length];
-    }
-
-    this.#settings.update({ audioOutputId: next.id });
-    this.#renderDeviceSelects();
-    await this.#applyAudioOutputDevice(next.id);
-    this.#toast(`Audio output: ${next.label}`);
   }
 
   // ---------------- PWA Install & Service Worker ----------------
@@ -2587,9 +3044,21 @@ class VoiceApp {
     el('btn-leave-dock').addEventListener('click', () => {
       void this.#leaveActiveRoom();
     });
-    el('btn-speaker-toggle').addEventListener('click', () => {
-      void this.#cycleAudioOutput();
+    el('btn-layout-menu').addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.#toggleLayoutMenu();
     });
+    for (const opt of document.querySelectorAll<HTMLButtonElement>(
+      '#layout-menu .layout-option'
+    )) {
+      opt.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const mode = opt.dataset.layout;
+        if (mode === 'tiled' || mode === 'spotlight') {
+          this.#setLayoutMode(mode);
+        }
+      });
+    }
     el('btn-open-chat').addEventListener('click', () => {
       this.#openChatModal();
     });
@@ -2643,16 +3112,72 @@ class VoiceApp {
       void this.#toggleScreenShare();
     });
 
-    el('btn-spotlight-close').addEventListener('click', () => {
-      this.#spotlightMinimized = true;
-      this.#pinnedStreamKey = null;
+    el('spotlight-frame').addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.spotlight-btn')) return;
+      e.stopPropagation();
+      this.#spotlightControlsRevealed = !this.#spotlightControlsRevealed;
+      el('spotlight-frame').classList.toggle(
+        'controls-visible',
+        this.#spotlightControlsRevealed
+      );
+    });
+
+    el('btn-spotlight-pin').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const spotlight = this.#resolveCurrentSpotlight();
+      if (!spotlight.targetId) return;
+      if (this.#pinnedSpotlightId === spotlight.targetId) {
+        this.#pinnedSpotlightId = null;
+        this.#tempSpotlightId = null;
+      } else {
+        this.#pinnedSpotlightId = spotlight.targetId;
+        this.#tempSpotlightId = null;
+      }
+      this.#spotlightControlsRevealed = true;
       this.#renderSpotlight();
       this.#renderSpeakerGrid();
     });
 
-    el('btn-spotlight-fullscreen').addEventListener('click', () => {
-      const frame = el('spotlight-stage').querySelector('.spotlight-frame');
-      if (!frame) return;
+    el('btn-spotlight-fit').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const spotlight = this.#resolveCurrentSpotlight();
+      if (spotlight.videoStream) {
+        this.#toggleVideoFit(spotlight.videoStream);
+      }
+    });
+
+    el('btn-spotlight-flip').addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.#videoMedia?.flipCamera().catch((err) => {
+        this.#toast(
+          err instanceof Error ? err.message : 'Unable to switch camera.',
+          true
+        );
+      });
+    });
+
+    el('btn-spotlight-peer').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const spotlight = this.#resolveCurrentSpotlight();
+      if (spotlight.participant) {
+        this.#openPeerModal(spotlight.participant.clientId);
+      }
+    });
+
+    el('btn-spotlight-close').addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.#tiledSpotlightMinimized = true;
+      this.#pinnedSpotlightId = null;
+      this.#tempSpotlightId = null;
+      this.#spotlightControlsRevealed = false;
+      this.#renderSpotlight();
+      this.#renderSpeakerGrid();
+    });
+
+    el('btn-spotlight-fullscreen').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const frame = el('spotlight-frame');
       if (document.fullscreenElement) {
         void document.exitFullscreen().catch(() => {});
       } else if (typeof frame.requestFullscreen === 'function') {
@@ -2660,7 +3185,8 @@ class VoiceApp {
       }
     });
 
-    el('btn-spotlight-pip').addEventListener('click', () => {
+    el('btn-spotlight-pip').addEventListener('click', (e) => {
+      e.stopPropagation();
       const video = el('spotlight-video-host').querySelector('video') as
         | (HTMLVideoElement & {
             requestPictureInPicture?: () => Promise<unknown>;
@@ -2668,6 +3194,47 @@ class VoiceApp {
         | null;
       if (video && typeof video.requestPictureInPicture === 'function') {
         void video.requestPictureInPicture().catch(() => {});
+      }
+    });
+
+    // Clicking or tapping outside tiles / spotlight / layout menu hides revealed
+    // overlay buttons, closes the layout menu, and releases temporary spotlight focus.
+    document.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (!target.closest('.layout-picker-wrap')) {
+        this.#closeLayoutMenu();
+      }
+      const inTile = Boolean(target.closest('.speaker-tile'));
+      const inSpotlight = Boolean(
+        target.closest('#spotlight-frame') ||
+          target.closest('#spotlight-switcher')
+      );
+      let needsRender = false;
+      if (!inTile && this.#revealedTileKey !== null) {
+        this.#revealedTileKey = null;
+        for (const t of document.querySelectorAll('.speaker-tile.controls-visible')) {
+          t.classList.remove('controls-visible');
+        }
+      }
+      if (!inSpotlight && this.#spotlightControlsRevealed) {
+        this.#spotlightControlsRevealed = false;
+        document
+          .getElementById('spotlight-frame')
+          ?.classList.remove('controls-visible');
+      }
+      if (
+        !inTile &&
+        !inSpotlight &&
+        this.#tempSpotlightId !== null &&
+        !target.closest('.modal-backdrop')
+      ) {
+        this.#tempSpotlightId = null;
+        needsRender = true;
+      }
+      if (needsRender && this.#activeRoom) {
+        this.#renderSpotlight();
+        this.#renderSpeakerGrid();
       }
     });
 
@@ -2704,7 +3271,9 @@ class VoiceApp {
       }
 
       if (e.code === 'Escape') {
-        if (!el('peer-modal').classList.contains('hidden')) {
+        if (!el('layout-menu').classList.contains('hidden')) {
+          this.#closeLayoutMenu();
+        } else if (!el('peer-modal').classList.contains('hidden')) {
           this.#closePeerModal();
         } else if (!el('invite-modal').classList.contains('hidden')) {
           this.#closeInviteModal();
