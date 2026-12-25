@@ -1,12 +1,12 @@
-const CACHE_VERSION = 18;
+const CACHE_VERSION = 19;
 const CACHE_NAME = `lobby-voice-v${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './css/style.css?v=18',
-  './app.min.js?v=18',
+  './css/style.css?v=19',
+  './app.min.js?v=19',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',

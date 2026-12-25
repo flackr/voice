@@ -114,16 +114,16 @@ describe('computeTileLayout', () => {
 });
 
 describe('computeStageLayout', () => {
-  test('shrinks tiles when spotlight is active and grows them back when spotlight is off', () => {
+  test('shrinks tiles when spotlight is active and places them below on moderate aspect ratios or on the right on wide screens', () => {
     const withoutSpotlight = computeStageLayout({
-      stageWidth: 1260,
+      stageWidth: 960,
       stageHeight: 660,
       tileCount: 4,
       hasSpotlight: false,
       reservedChromeHeight: 28,
     });
-    const withSpotlight = computeStageLayout({
-      stageWidth: 1260,
+    const moderateSpotlight = computeStageLayout({
+      stageWidth: 960,
       stageHeight: 660,
       tileCount: 4,
       hasSpotlight: true,
@@ -131,19 +131,100 @@ describe('computeStageLayout', () => {
     });
 
     expect(withoutSpotlight.spotlightMaxHeight).toBe(0);
-    expect(withSpotlight.spotlightMaxHeight).toBeGreaterThan(250);
+    expect(moderateSpotlight.spotlightMaxHeight).toBeGreaterThan(250);
 
     // Without spotlight: 2x2 big tiles.
     expect(withoutSpotlight.columns).toBe(2);
     expect(withoutSpotlight.rows).toBe(2);
-    expect(withoutSpotlight.tileWidth).toBeGreaterThan(380);
+    expect(withoutSpotlight.tileWidth).toBeGreaterThan(360);
 
-    // With spotlight: shrinks into a single horizontal strip underneath.
-    expect(withSpotlight.columns).toBe(4);
-    expect(withSpotlight.rows).toBe(1);
-    expect(withSpotlight.tileWidth).toBeLessThan(withoutSpotlight.tileWidth);
-    expect(withSpotlight.tileHeight).toBeLessThan(withoutSpotlight.tileHeight);
-    expect(withSpotlight.fitsWithoutScroll).toBe(true);
+    // Moderate aspect ratio (960x660 = 1.45): horizontal strip underneath.
+    expect(moderateSpotlight.spotlightTilesPlacement).toBe('bottom');
+    expect(moderateSpotlight.railWidth).toBe(0);
+    expect(moderateSpotlight.columns).toBe(4);
+    expect(moderateSpotlight.rows).toBe(1);
+    expect(moderateSpotlight.tileWidth).toBeLessThan(withoutSpotlight.tileWidth);
+    expect(moderateSpotlight.tileHeight).toBeLessThan(withoutSpotlight.tileHeight);
+    expect(moderateSpotlight.fitsWithoutScroll).toBe(true);
+
+    // Wide desktop (1260x660 = 1.91): places tiles down the right-hand side so
+    // the spotlight keeps the full stage height.
+    const wideSpotlight = computeStageLayout({
+      stageWidth: 1260,
+      stageHeight: 660,
+      tileCount: 4,
+      hasSpotlight: true,
+      reservedChromeHeight: 0,
+    });
+    expect(wideSpotlight.spotlightTilesPlacement).toBe('right');
+    expect(wideSpotlight.spotlightHeight).toBe(660);
+    expect(wideSpotlight.columns).toBe(1);
+    expect(wideSpotlight.rows).toBe(4);
+    expect(wideSpotlight.railWidth).toBeGreaterThan(0);
+    expect(wideSpotlight.spotlightWidth + wideSpotlight.railWidth + 14).toBeLessThanOrEqual(
+      1260
+    );
+    expect(wideSpotlight.fitsWithoutScroll).toBe(true);
+
+    // Ultrawide desktop (1920x800) with 8 companion tiles uses a 2-column right rail
+    // without scrolling while keeping the spotlight full-height.
+    const ultrawideMany = computeStageLayout({
+      stageWidth: 1920,
+      stageHeight: 800,
+      tileCount: 8,
+      hasSpotlight: true,
+      reservedChromeHeight: 0,
+    });
+    expect(ultrawideMany.spotlightTilesPlacement).toBe('right');
+    expect(ultrawideMany.spotlightHeight).toBe(800);
+    expect(ultrawideMany.columns).toBe(2);
+    expect(ultrawideMany.rows).toBe(4);
+    expect(ultrawideMany.fitsWithoutScroll).toBe(true);
+    expect(ultrawideMany.spotlightWidth + ultrawideMany.railWidth + 14).toBeLessThanOrEqual(
+      1920
+    );
+
+    // Wide landscape phone (720x320) also benefits from right-hand rail.
+    const landscapePhone = computeStageLayout({
+      stageWidth: 720,
+      stageHeight: 320,
+      tileCount: 3,
+      hasSpotlight: true,
+    });
+    expect(landscapePhone.spotlightTilesPlacement).toBe('right');
+    expect(landscapePhone.spotlightHeight).toBe(320);
+    expect(landscapePhone.spotlightWidth + landscapePhone.railWidth + 14).toBeLessThanOrEqual(
+      720
+    );
+    // Portrait phone with many participants uses a single horizontally scrollable bottom rail
+    // while keeping the spotlight tall and pinned above it.
+    const mobileCrowded = computeStageLayout({
+      stageWidth: 360,
+      stageHeight: 560,
+      tileCount: 10,
+      hasSpotlight: true,
+    });
+    expect(mobileCrowded.spotlightTilesPlacement).toBe('bottom');
+    expect(mobileCrowded.rows).toBe(1);
+    expect(mobileCrowded.columns).toBe(10);
+    expect(mobileCrowded.fitsWithoutScroll).toBe(false);
+    expect(mobileCrowded.tileWidth).toBeGreaterThanOrEqual(100);
+    expect(mobileCrowded.tileHeight).toBeGreaterThanOrEqual(76);
+    expect(mobileCrowded.spotlightHeight).toBeGreaterThan(360);
+
+    // Moderate desktop with many participants also keeps a single horizontally scrollable rail.
+    const desktopCrowded = computeStageLayout({
+      stageWidth: 960,
+      stageHeight: 660,
+      tileCount: 14,
+      hasSpotlight: true,
+    });
+    expect(desktopCrowded.spotlightTilesPlacement).toBe('bottom');
+    expect(desktopCrowded.rows).toBe(1);
+    expect(desktopCrowded.columns).toBe(14);
+    expect(desktopCrowded.fitsWithoutScroll).toBe(false);
+    expect(desktopCrowded.tileWidth).toBeGreaterThanOrEqual(118);
+    expect(desktopCrowded.spotlightHeight).toBeGreaterThan(480);
   });
 
   test('handles portrait phone with spotlight by filling remaining portrait space cleanly', () => {
@@ -153,6 +234,7 @@ describe('computeStageLayout', () => {
       tileCount: 3,
       hasSpotlight: true,
     });
+    expect(mobileSpotlight.spotlightTilesPlacement).toBe('bottom');
     expect(mobileSpotlight.spotlightWidth).toBe(360);
     // Remaining area after compact bottom strip is tall/portrait on a portrait phone!
     expect(mobileSpotlight.spotlightHeight).toBeGreaterThan(360);

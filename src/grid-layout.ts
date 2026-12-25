@@ -44,6 +44,8 @@ export interface StageLayoutInput {
   reservedChromeHeight?: number;
 }
 
+export type SpotlightTilesPlacement = 'bottom' | 'right';
+
 export interface StageLayoutResult extends TileLayoutResult {
   /** Recommended width for `.spotlight-frame` when spotlight is visible, else 0. */
   spotlightWidth: number;
@@ -51,6 +53,10 @@ export interface StageLayoutResult extends TileLayoutResult {
   spotlightHeight: number;
   /** Alias for spotlightHeight for callers reading the vertical spotlight budget. */
   spotlightMaxHeight: number;
+  /** Placement of companion tiles relative to the spotlight ('bottom' or 'right'). */
+  spotlightTilesPlacement: SpotlightTilesPlacement;
+  /** Width reserved for the companion tile rail when placed on the right, else 0. */
+  railWidth: number;
 }
 
 export interface SpotlightCandidate {
@@ -415,10 +421,21 @@ export function computeTileLayout(input: TileLayoutInput): TileLayoutResult {
   };
 }
 
+function computeEffective16x9Area(width: number, height: number): number {
+  if (width <= 0 || height <= 0) return 0;
+  const targetRatio = 16 / 9;
+  const fitW = Math.min(width, height * targetRatio);
+  const fitH = Math.min(height, width / targetRatio);
+  return fitW * fitH;
+}
+
 /**
  * Computes both the spotlight frame dimensions (filling the remaining stage
  * area with an aspect ratio close to the device/remaining space) and the
  * speaker grid tile layout from the available `.speaker-stage` dimensions.
+ * On wide screens, considers placing the companion tiles in a vertical rail
+ * down the right-hand side when that gives the spotlight significantly more
+ * usable video area than a bottom strip.
  */
 export function computeStageLayout(input: StageLayoutInput): StageLayoutResult {
   const stageWidth = Math.max(0, input.stageWidth);
@@ -445,6 +462,8 @@ export function computeStageLayout(input: StageLayoutInput): StageLayoutResult {
       spotlightWidth: 0,
       spotlightHeight: 0,
       spotlightMaxHeight: 0,
+      spotlightTilesPlacement: 'bottom',
+      railWidth: 0,
     };
   }
 
@@ -466,60 +485,146 @@ export function computeStageLayout(input: StageLayoutInput): StageLayoutResult {
       spotlightWidth,
       spotlightHeight,
       spotlightMaxHeight: spotlightHeight,
+      spotlightTilesPlacement: 'bottom',
+      railWidth: 0,
     };
   }
 
-  // Spotlight with companion small tiles underneath:
-  // Reserve a compact strip for small tiles, then size the spotlight frame to
-  // fill the remaining stage area (naturally matching the device's aspect ratio).
+  // Candidate 1: Companion small tiles in a single horizontal rail underneath
+  // (centered when all tiles fit, horizontally scrollable when many join so the
+  // spotlight stays large and pinned above the rail).
   const isPortrait = stageHeight > stageWidth;
+  const bottomGap = compact ? 8 : 12;
+  const bottomAspect = isPortrait ? 1.15 : 4 / 3;
   const minSmallTileWidth = compact ? 100 : 118;
   const minSmallTileHeight = compact ? 76 : 86;
   const maxSmallTileHeight = compact ? 110 : 132;
   const maxSmallTileWidth = compact ? 168 : 220;
 
-  // Give small tiles up to ~28% (landscape) or ~26% (portrait) of usable height,
-  // while guaranteeing at least one readable row of small tiles.
-  const stripBudget = Math.max(
+  // Give the bottom single-row rail up to ~24% (landscape) or ~22% (portrait)
+  // of usable height, always respecting min/max readable tile heights.
+  const stripBudget = clamp(
+    Math.floor(usableHeight * (isPortrait ? 0.22 : 0.24)),
     minSmallTileHeight,
-    Math.min(
-      Math.floor(usableHeight * (isPortrait ? 0.26 : 0.28)),
-      maxSmallTileHeight * 2 + (compact ? 8 : 12)
-    )
+    maxSmallTileHeight
   );
 
-  const layout = computeTileLayout({
-    containerWidth: stageWidth,
-    containerHeight: stripBudget,
-    count: tileCount,
-    gap: compact ? 8 : 12,
-    aspectRatio: isPortrait ? 1.15 : 4 / 3,
-    minTileWidth: minSmallTileWidth,
-    minTileHeight: minSmallTileHeight,
-    maxTileWidth: maxSmallTileWidth,
-    maxTileHeight: maxSmallTileHeight,
-  });
+  const availWPerTile = (stageWidth - bottomGap * (tileCount - 1)) / tileCount;
+  const bottomFitsSingleRow = availWPerTile >= minSmallTileWidth;
 
-  // Actual height consumed by the small tile strip (capped if scrollable so spotlight stays large).
-  const rawStripHeight =
-    layout.rows * layout.tileHeight + Math.max(0, layout.rows - 1) * layout.gap;
-  const effectiveStripHeight = layout.fitsWithoutScroll
-    ? rawStripHeight
-    : stripBudget;
+  let bottomTileW: number;
+  let bottomTileH: number;
+  if (bottomFitsSingleRow) {
+    let w = Math.min(availWPerTile, stripBudget * bottomAspect, maxSmallTileWidth);
+    let h = w / bottomAspect;
+    if (h > stripBudget) {
+      h = stripBudget;
+      w = h * bottomAspect;
+    }
+    bottomTileW = Math.max(minSmallTileWidth, Math.floor(w));
+    bottomTileH = Math.max(minSmallTileHeight, Math.floor(h));
+  } else {
+    // Scrollable horizontal rail: keep tiles at a comfortable readable size.
+    bottomTileH = Math.floor(stripBudget);
+    bottomTileW = Math.floor(
+      clamp(bottomTileH * bottomAspect, minSmallTileWidth, maxSmallTileWidth)
+    );
+  }
 
-  const spotlightHeight = Math.max(
+  const bottomLayout: TileLayoutResult = {
+    columns: tileCount,
+    rows: 1,
+    tileWidth: bottomTileW,
+    tileHeight: bottomTileH,
+    gap: bottomGap,
+    fitsWithoutScroll: bottomFitsSingleRow,
+  };
+
+  // Reserve a few extra pixels below tiles for the horizontal scrollbar when scrollable.
+  const effectiveStripHeight = bottomTileH + (bottomFitsSingleRow ? 0 : 10);
+
+  const bottomSpotlightHeight = Math.max(
     140,
     Math.floor(usableHeight - effectiveStripHeight - stageGap)
   );
-  const spotlightWidth = Math.max(
+  const bottomSpotlightWidth = Math.max(
     160,
-    Math.floor(Math.min(stageWidth, spotlightHeight * MAX_SPOTLIGHT_ASPECT))
+    Math.floor(
+      Math.min(stageWidth, bottomSpotlightHeight * MAX_SPOTLIGHT_ASPECT)
+    )
   );
 
-  return {
-    ...layout,
-    spotlightWidth,
-    spotlightHeight,
-    spotlightMaxHeight: spotlightHeight,
+  const bottomResult: StageLayoutResult = {
+    ...bottomLayout,
+    spotlightWidth: bottomSpotlightWidth,
+    spotlightHeight: bottomSpotlightHeight,
+    spotlightMaxHeight: bottomSpotlightHeight,
+    spotlightTilesPlacement: 'bottom',
+    railWidth: 0,
   };
+
+  // Candidate 2: On wide landscape screens, evaluate placing the companion tiles
+  // in a vertical rail down the right-hand side so the spotlight keeps full height.
+  if (stageWidth >= 560 && stageWidth > stageHeight * 1.45) {
+    const shortLandscape = stageHeight < 420;
+    const railGap = shortLandscape ? 8 : 10;
+    const minRailW = shortLandscape ? 112 : 148;
+    const minRailH = shortLandscape ? 72 : 90;
+    const maxRailW = shortLandscape ? 148 : 216;
+    const maxRailH = shortLandscape ? 98 : 144;
+
+    const allowTwoCols = tileCount >= 5 && stageWidth >= 1360;
+    const maxRailBudgetW = allowTwoCols
+      ? Math.min(maxRailW * 2 + railGap, Math.floor(stageWidth * 0.26))
+      : Math.min(maxRailW, Math.floor(stageWidth * 0.22));
+    const railBudgetW = Math.max(minRailW, maxRailBudgetW);
+
+    const rightLayout = computeTileLayout({
+      containerWidth: railBudgetW,
+      containerHeight: stageHeight,
+      count: tileCount,
+      gap: railGap,
+      aspectRatio: 4 / 3,
+      minTileWidth: minRailW,
+      minTileHeight: minRailH,
+      maxTileWidth: maxRailW,
+      maxTileHeight: maxRailH,
+    });
+
+    const contentRailW =
+      rightLayout.columns * rightLayout.tileWidth +
+      Math.max(0, rightLayout.columns - 1) * rightLayout.gap;
+    // Reserve a few extra pixels for border rounding / scrollbar when scrollable.
+    const railWidth = contentRailW + (rightLayout.fitsWithoutScroll ? 2 : 12);
+    const remainingWidth = Math.floor(stageWidth - railWidth - stageGap);
+
+    if (remainingWidth >= 320) {
+      const rightSpotlightHeight = Math.floor(usableHeight);
+      const rightSpotlightWidth = Math.floor(
+        Math.min(remainingWidth, rightSpotlightHeight * MAX_SPOTLIGHT_ASPECT)
+      );
+
+      const bottomArea = computeEffective16x9Area(
+        bottomSpotlightWidth,
+        bottomSpotlightHeight
+      );
+      const rightArea = computeEffective16x9Area(
+        rightSpotlightWidth,
+        rightSpotlightHeight
+      );
+
+      if (rightArea > bottomArea * 1.05) {
+        return {
+          ...rightLayout,
+          spotlightWidth: rightSpotlightWidth,
+          spotlightHeight: rightSpotlightHeight,
+          spotlightMaxHeight: rightSpotlightHeight,
+          spotlightTilesPlacement: 'right',
+          railWidth,
+        };
+      }
+    }
+  }
+
+  return bottomResult;
 }

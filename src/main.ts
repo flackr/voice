@@ -2605,12 +2605,22 @@ class VoiceApp {
       reservedChromeHeight,
     });
 
+    const isSideRail =
+      hasSpotlight && layout.spotlightTilesPlacement === 'right';
+    stage.classList.toggle('spotlight-side', isSideRail);
+
     if (hasSpotlight && layout.spotlightHeight > 0) {
       stage.style.setProperty('--spotlight-w', `${layout.spotlightWidth}px`);
       stage.style.setProperty('--spotlight-h', `${layout.spotlightHeight}px`);
     } else {
       stage.style.removeProperty('--spotlight-w');
       stage.style.removeProperty('--spotlight-h');
+    }
+
+    if (isSideRail && layout.railWidth > 0) {
+      grid.style.setProperty('--rail-w', `${layout.railWidth}px`);
+    } else {
+      grid.style.removeProperty('--rail-w');
     }
 
     grid.style.setProperty('--grid-cols', String(layout.columns));
@@ -3517,6 +3527,26 @@ class VoiceApp {
     el('btn-screen-toggle').addEventListener('click', () => {
       void this.#toggleScreenShare();
     });
+
+    el('speaker-grid').addEventListener(
+      'wheel',
+      (e) => {
+        const stage = document.querySelector<HTMLElement>('.speaker-stage');
+        if (
+          !stage ||
+          !stage.classList.contains('has-spotlight') ||
+          stage.classList.contains('spotlight-side') ||
+          !stage.classList.contains('is-scrollable')
+        ) {
+          return;
+        }
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          el('speaker-grid').scrollLeft += e.deltaY;
+          e.preventDefault();
+        }
+      },
+      { passive: false }
+    );
 
     el('spotlight-frame').addEventListener('click', (e) => {
       const target = e.target as HTMLElement | null;

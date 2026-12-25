@@ -1483,8 +1483,59 @@ select {
   margin: 0;
 }
 
+.speaker-stage.has-spotlight {
+  overflow-y: hidden;
+}
+
 .speaker-stage.has-spotlight .speaker-grid {
   margin: 0;
+}
+
+.speaker-stage.has-spotlight:not(.spotlight-side) .speaker-grid {
+  width: 100%;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  justify-content: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity;
+}
+
+.speaker-stage.has-spotlight:not(.spotlight-side).is-scrollable .speaker-grid {
+  justify-content: flex-start;
+  padding-bottom: 6px;
+}
+
+.speaker-stage.has-spotlight:not(.spotlight-side) .speaker-tile {
+  scroll-snap-align: start;
+}
+
+.speaker-stage.has-spotlight.spotlight-side {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  overflow-y: hidden;
+}
+
+.speaker-stage.has-spotlight.spotlight-side .spotlight-stage {
+  width: auto;
+  flex: 0 0 auto;
+}
+
+.speaker-stage.has-spotlight.spotlight-side .speaker-grid {
+  width: var(--rail-w, auto);
+  max-width: var(--rail-w, none);
+  max-height: 100%;
+  margin: 0;
+  align-content: center;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+.speaker-stage.has-spotlight.spotlight-side.is-scrollable .speaker-grid {
+  align-content: flex-start;
+  padding-right: 4px;
 }
 
 .speaker-tile {
