@@ -1,4 +1,4 @@
-const CACHE_VERSION = 14;
+const CACHE_VERSION = 15;
 const CACHE_NAME = `lobby-voice-v${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = [
@@ -55,11 +55,23 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.search && req.mode !== 'navigate') return;
 
-  // Network-first for HTML navigations so deploys and ?room=CODE links stay fresh.
+  // Serve the cached app shell atomically for navigations so index.html always
+  // matches the cached app.min.js and style.css until the user activates a new
+  // service worker (query strings like ?room=CODE or OAuth ?code= stay intact).
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req).catch(() =>
-        caches.open(CACHE_NAME).then((cache) => cache.match('./index.html'))
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match('./index.html').then((cached) => {
+          if (cached) {
+            return cached;
+          }
+          return fetch(req).then((res) => {
+            if (res && res.status === 200 && res.type === 'basic') {
+              cache.put('./index.html', res.clone());
+            }
+            return res;
+          });
+        })
       )
     );
     return;

@@ -185,16 +185,12 @@ class VoiceApp {
     this.#registerServiceWorker();
     void this.#refreshDevices();
 
+    this.#setAuthLoading(true, 'Checking session…');
+
     try {
-      const lobby = getLobbyGlobal();
-      const canonicalBaseUrl = new URL('./', window.location.href).href;
-      this.#client = new lobby.LobbyClient({
-        serverUrl: LOBBY_SERVER_URL,
-        baseUrl: canonicalBaseUrl,
-        persistSession: true,
-        logLevel: 'warn',
-      });
+      this.#ensureLobbyClient();
     } catch (err) {
+      this.#setAuthLoading(false);
       this.#showAuthError(
         err instanceof Error ? err.message : 'Failed to initialize Lobby SDK.'
       );
@@ -204,12 +200,14 @@ class VoiceApp {
 
     // 1. Handle OAuth redirect callback if returning from Lobby sign-in.
     try {
-      const callbackAuth = await this.#client.handleRedirectCallback();
+      const callbackAuth = await this.#client!.handleRedirectCallback();
       if (callbackAuth) {
+        this.#setAuthLoading(false);
         await this.#onSignedIn(callbackAuth);
         return;
       }
     } catch (err) {
+      this.#setAuthLoading(false);
       this.#showAuthError(
         err instanceof Error ? err.message : 'Sign-in failed.'
       );
@@ -219,8 +217,9 @@ class VoiceApp {
 
     // 2. Restore persisted session if still valid.
     try {
-      const restored = await this.#client.restoreSession();
+      const restored = await this.#client!.restoreSession();
       if (restored) {
+        this.#setAuthLoading(false);
         await this.#onSignedIn(restored);
         return;
       }
@@ -228,7 +227,27 @@ class VoiceApp {
       // Ignore restore errors and show sign-in view.
     }
 
+    this.#setAuthLoading(false);
     this.#showView('auth');
+  }
+
+  #ensureLobbyClient(): LobbyClientLike {
+    if (this.#client) return this.#client;
+    const lobby = getLobbyGlobal();
+    const canonicalBaseUrl = new URL('./', window.location.href).href;
+    this.#client = new lobby.LobbyClient({
+      serverUrl: LOBBY_SERVER_URL,
+      baseUrl: canonicalBaseUrl,
+      persistSession: true,
+      logLevel: 'warn',
+    });
+    return this.#client;
+  }
+
+  #setAuthLoading(loading: boolean, label: string = 'Continue with Lobby'): void {
+    const btn = el<HTMLButtonElement>('btn-sign-in');
+    btn.disabled = loading;
+    btn.textContent = loading ? label : 'Continue with Lobby';
   }
 
   // ---------------- View & Modal Navigation ----------------
@@ -369,13 +388,25 @@ class VoiceApp {
   // ---------------- Auth Lifecycle ----------------
 
   async #startSignIn(): Promise<void> {
-    if (!this.#client) return;
     this.#showAuthError('');
+    let client: LobbyClientLike;
     try {
-      await this.#client.startRedirectAuth({
+      client = this.#ensureLobbyClient();
+    } catch (err) {
+      this.#showAuthError(
+        err instanceof Error
+          ? `${err.message} Try reloading the page.`
+          : 'Unable to initialize Lobby sign-in. Try reloading the page.'
+      );
+      return;
+    }
+    this.#setAuthLoading(true, 'Redirecting to Lobby…');
+    try {
+      await client.startRedirectAuth({
         scopes: ['profile', 'rooms', 'friends'],
       });
     } catch (err) {
+      this.#setAuthLoading(false);
       this.#showAuthError(
         err instanceof Error ? err.message : 'Unable to start Lobby sign-in.'
       );
