@@ -1937,6 +1937,11 @@ select {
   gap: 8px;
 }
 
+.control-group.is-auto .slider {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .control-label-row {
   display: flex;
   align-items: center;

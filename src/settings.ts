@@ -1,4 +1,4 @@
-import type { VoiceTransmissionMode } from './lobby-types.ts';
+import type { VadMode, VoiceTransmissionMode } from './lobby-types.ts';
 
 export type CreatableRoomVisibility = 'friends' | 'private';
 
@@ -20,6 +20,7 @@ export interface VoiceAppSettings {
   theme: ThemePreference;
   layoutMode: LayoutMode;
   mode: VoiceTransmissionMode;
+  vadMode: VadMode;
   vadThreshold: number; // RMS 0.001..0.35
   vadHoldMs: number; // 50..1200
   pttKey: string; // KeyboardEvent.code, e.g. 'Space'
@@ -41,6 +42,7 @@ export const DEFAULT_SETTINGS: VoiceAppSettings = {
   theme: 'system',
   layoutMode: 'tiled',
   mode: 'voice-activity',
+  vadMode: 'auto',
   vadThreshold: 0.010,
   vadHoldMs: 300,
   pttKey: 'Space',
@@ -58,6 +60,7 @@ export const DEFAULT_SETTINGS: VoiceAppSettings = {
 
 const VALID_THEMES: readonly ThemePreference[] = ['system', 'dark', 'light'];
 const VALID_LAYOUTS: readonly LayoutMode[] = ['tiled', 'spotlight'];
+const VALID_VAD_MODES: readonly VadMode[] = ['auto', 'manual'];
 
 const VALID_MODES: readonly VoiceTransmissionMode[] = [
   'voice-activity',
@@ -139,6 +142,9 @@ export function sanitizeSettings(raw: unknown): VoiceAppSettings {
   const mode = VALID_MODES.includes(obj.mode as VoiceTransmissionMode)
     ? (obj.mode as VoiceTransmissionMode)
     : DEFAULT_SETTINGS.mode;
+  const vadMode = VALID_VAD_MODES.includes(obj.vadMode as VadMode)
+    ? (obj.vadMode as VadMode)
+    : DEFAULT_SETTINGS.vadMode;
   const defaultVisibility = VALID_VISIBILITIES.includes(
     obj.defaultVisibility as CreatableRoomVisibility
   )
@@ -167,6 +173,7 @@ export function sanitizeSettings(raw: unknown): VoiceAppSettings {
     theme,
     layoutMode,
     mode,
+    vadMode,
     vadThreshold:
       typeof obj.vadThreshold === 'number' && Number.isFinite(obj.vadThreshold)
         ? clamp(obj.vadThreshold, 0.001, METER_MAX_RMS)

@@ -18,6 +18,7 @@ import {
   type LobbyRoomLike,
   type RoomConnectionEvent,
   type RoomSummary,
+  type VadMode,
   type VideoChatLike,
   type VoicePeerState,
   type VoiceTransmissionMode,
@@ -161,6 +162,7 @@ class VoiceApp {
   constructor() {
     this.#selectedVisibility = this.#settings.get().defaultVisibility;
     this.#roomMeterEvaluator.setConfig({
+      mode: this.#settings.get().vadMode,
       threshold: this.#settings.get().vadThreshold,
       holdMs: this.#settings.get().vadHoldMs,
     });
@@ -875,8 +877,8 @@ class VoiceApp {
           this.#renderSpeakerGrid();
         }),
         ...meshStatusUnsubs,
-        room.voice.on('level', (level, speaking) => {
-          this.#handleRoomMicLevel(level, speaking);
+        room.voice.on('level', (level, speaking, effectiveThreshold) => {
+          this.#handleRoomMicLevel(level, speaking, effectiveThreshold);
         }),
         room.voice.on('participants', (participants) => {
           this.#participants = sortParticipantsStable(participants);
@@ -1008,6 +1010,7 @@ class VoiceApp {
         muted: s.muted,
         receiveOnly,
         ...(stream ? { stream } : {}),
+        vadMode: s.vadMode,
         vadThreshold: s.vadThreshold,
         vadHoldMs: s.vadHoldMs,
         masterVolume: s.masterVolume,
@@ -2696,9 +2699,14 @@ class VoiceApp {
       : `Hold (${formatKeyCode(settings.pttKey)})`;
 
     // Mode & threshold marker
-    const threshPct = rmsToMeterPercent(settings.vadThreshold);
+    const liveThreshold =
+      settings.vadMode === 'auto'
+        ? (room?.voice.effectiveVadThreshold ??
+          this.#roomMeterEvaluator.effectiveThreshold)
+        : settings.vadThreshold;
+    const threshPct = rmsToMeterPercent(liveThreshold);
     const dockThreshold = el('dock-meter-threshold');
-    dockThreshold.style.left = `${threshPct}%`;
+    dockThreshold.style.left = `${threshPct.toFixed(1)}%`;
     dockThreshold.classList.toggle('hidden', mode !== 'voice-activity');
 
     el('dock-mode-label').textContent =
@@ -2726,11 +2734,25 @@ class VoiceApp {
     }
   }
 
-  #handleRoomMicLevel(level: number, speaking: boolean): void {
+  #handleRoomMicLevel(
+    level: number,
+    speaking: boolean,
+    effectiveThreshold?: number
+  ): void {
     const pct = rmsToMeterPercent(level);
     const fill = el('dock-meter-fill');
     fill.style.width = `${pct.toFixed(1)}%`;
     fill.classList.toggle('gate-open', speaking);
+
+    const settings = this.#settings.get();
+    const activeThreshold =
+      settings.vadMode === 'auto'
+        ? (effectiveThreshold ??
+          this.#activeRoom?.voice.effectiveVadThreshold ??
+          this.#roomMeterEvaluator.effectiveThreshold)
+        : settings.vadThreshold;
+    const dockThreshold = el('dock-meter-threshold');
+    dockThreshold.style.left = `${rmsToMeterPercent(activeThreshold).toFixed(1)}%`;
 
     const speakingLabel = el('dock-speaking-label');
     if (this.#activeRoom?.voice.muted || this.#receiveOnlyMode) {
@@ -2751,7 +2773,18 @@ class VoiceApp {
       !el('settings-modal').classList.contains('hidden')
     ) {
       const sample = this.#roomMeterEvaluator.evaluate(level, performance.now());
-      this.#renderSelfTestSample(sample, true);
+      this.#renderSelfTestSample(
+        {
+          ...sample,
+          effectiveThreshold:
+            effectiveThreshold ??
+            this.#activeRoom?.voice.effectiveVadThreshold ??
+            sample.effectiveThreshold,
+          gateOpen:
+            settings.mode === 'voice-activity' ? speaking : sample.gateOpen,
+        },
+        true
+      );
     }
   }
 
@@ -2884,10 +2917,31 @@ class VoiceApp {
       ? 'Press any key…'
       : formatKeyCode(s.pttKey);
 
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.seg-btn[data-vad-mode]'
+    )) {
+      btn.classList.toggle('active', btn.dataset.vadMode === s.vadMode);
+    }
+
+    const isAutoVad = s.vadMode === 'auto';
+    el('vad-sensitivity-hint').textContent = isAutoVad
+      ? 'Automatically adapts to your mic volume and background noise.'
+      : "Speak normally and slide the threshold line just above your room's background noise.";
+    el('vad-threshold-group').classList.toggle('is-auto', isAutoVad);
+    const threshSlider = el<HTMLInputElement>('vad-threshold-slider');
+    threshSlider.disabled = isAutoVad;
+
     const threshPct = Math.round(rmsToMeterPercent(s.vadThreshold));
-    el<HTMLInputElement>('vad-threshold-slider').value = String(threshPct);
-    el('vad-threshold-value').textContent = s.vadThreshold.toFixed(3);
-    el('selftest-meter-threshold').style.left = `${threshPct}%`;
+    threshSlider.value = String(threshPct);
+
+    const displayedThreshold = isAutoVad
+      ? (this.#activeRoom?.voice.effectiveVadThreshold ??
+        this.#roomMeterEvaluator.effectiveThreshold)
+      : s.vadThreshold;
+    el('vad-threshold-value').textContent = isAutoVad
+      ? `Auto · ${displayedThreshold.toFixed(3)}`
+      : s.vadThreshold.toFixed(3);
+    el('selftest-meter-threshold').style.left = `${rmsToMeterPercent(displayedThreshold).toFixed(1)}%`;
 
     el<HTMLInputElement>('vad-hold-slider').value = String(s.vadHoldMs);
     el('vad-hold-value').textContent = `${s.vadHoldMs} ms`;
@@ -2901,11 +2955,13 @@ class VoiceApp {
     el<HTMLInputElement>('toggle-agc').checked = s.autoGainControl;
 
     this.#roomMeterEvaluator.setConfig({
+      mode: s.vadMode,
       threshold: s.vadThreshold,
       holdMs: s.vadHoldMs,
     });
     if (this.#selfTest.running) {
       this.#selfTest.updateConfig({
+        vadMode: s.vadMode,
         threshold: s.vadThreshold,
         holdMs: s.vadHoldMs,
         masterVolume: s.masterVolume,
@@ -2915,6 +2971,7 @@ class VoiceApp {
     if (this.#activeRoom) {
       this.#activeRoom.voice.setMode(s.mode);
       this.#activeRoom.voice.setVadConfig({
+        mode: s.vadMode,
         threshold: s.vadThreshold,
         holdMs: s.vadHoldMs,
       });
@@ -2954,6 +3011,7 @@ class VoiceApp {
   #renderSelfTestSample(sample: VadSampleResult, fromRoom: boolean): void {
     const pct = rmsToMeterPercent(sample.rms);
     const peakPct = rmsToMeterPercent(sample.peak);
+    const threshPct = rmsToMeterPercent(sample.effectiveThreshold);
 
     const fill = el('selftest-meter-fill');
     fill.style.width = `${pct.toFixed(1)}%`;
@@ -2962,6 +3020,12 @@ class VoiceApp {
     const peak = el('selftest-meter-peak');
     peak.style.left = `${peakPct.toFixed(1)}%`;
     peak.classList.toggle('visible', sample.peak > 0.002);
+
+    el('selftest-meter-threshold').style.left = `${threshPct.toFixed(1)}%`;
+    if (this.#settings.get().vadMode === 'auto') {
+      el('vad-threshold-value').textContent =
+        `Auto · ${sample.effectiveThreshold.toFixed(3)}`;
+    }
 
     el('selftest-rms-readout').textContent = `Level: ${sample.rms.toFixed(3)}`;
 
@@ -2989,6 +3053,7 @@ class VoiceApp {
     const s = this.#settings.get();
     try {
       const acquired = await this.#selfTest.start({
+        vadMode: s.vadMode,
         threshold: s.vadThreshold,
         holdMs: s.vadHoldMs,
         loopback: this.#selfTestLoopback,
@@ -3804,12 +3869,24 @@ class VoiceApp {
       this.#syncSelfTestControls();
     });
 
+    for (const btn of document.querySelectorAll<HTMLButtonElement>(
+      '.seg-btn[data-vad-mode]'
+    )) {
+      btn.addEventListener('click', () => {
+        const vadMode = btn.dataset.vadMode as VadMode | undefined;
+        if (!vadMode) return;
+        this.#syncSettingsUi(this.#settings.update({ vadMode }));
+      });
+    }
+
     el<HTMLInputElement>('vad-threshold-slider').addEventListener(
       'input',
       (e) => {
         const pct = Number((e.target as HTMLInputElement).value);
         const vadThreshold = meterPercentToRms(pct);
-        this.#syncSettingsUi(this.#settings.update({ vadThreshold }));
+        this.#syncSettingsUi(
+          this.#settings.update({ vadMode: 'manual', vadThreshold })
+        );
       }
     );
 

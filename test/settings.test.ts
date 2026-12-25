@@ -33,6 +33,7 @@ describe('SettingsStore & audio curves', () => {
       theme: 'light',
       layoutMode: 'spotlight',
       mode: 'push-to-talk',
+      vadMode: 'manual',
       pttKey: 'KeyV',
       vadThreshold: 0.04,
       vadHoldMs: 450,
@@ -53,6 +54,7 @@ describe('SettingsStore & audio curves', () => {
     expect(loaded.theme).toBe('light');
     expect(loaded.layoutMode).toBe('spotlight');
     expect(loaded.mode).toBe('push-to-talk');
+    expect(loaded.vadMode).toBe('manual');
     expect(loaded.pttKey).toBe('KeyV');
     expect(loaded.vadThreshold).toBe(0.04);
     expect(loaded.vadHoldMs).toBe(450);
@@ -83,6 +85,7 @@ describe('SettingsStore & audio curves', () => {
         theme: 'neon',
         layoutMode: 'cascade',
         mode: 'invalid-mode',
+        vadMode: 'bogus',
         defaultVisibility: 'public',
         vadThreshold: 99,
         vadHoldMs: -50,
@@ -98,6 +101,7 @@ describe('SettingsStore & audio curves', () => {
     expect(s.theme).toBe('system');
     expect(s.layoutMode).toBe('tiled');
     expect(s.mode).toBe('voice-activity');
+    expect(s.vadMode).toBe('auto');
     expect(s.defaultVisibility).toBe('friends');
     expect(s.vadThreshold).toBeLessThanOrEqual(0.35);
     expect(s.vadHoldMs).toBe(50);

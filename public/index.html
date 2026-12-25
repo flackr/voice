@@ -875,8 +875,18 @@
                 <h3>Mic Self-Test &amp; Sensitivity</h3>
                 <span id="selftest-gate-pill" class="gate-pill gate-closed">Idle</span>
               </div>
-              <p class="hint">
-                Speak normally and slide the threshold line just above your room's background noise.
+
+              <div class="visibility-row" role="radiogroup" aria-label="Sensitivity mode">
+                <button type="button" class="seg-btn active" data-vad-mode="auto">
+                  Auto
+                </button>
+                <button type="button" class="seg-btn" data-vad-mode="manual">
+                  Manual
+                </button>
+              </div>
+
+              <p id="vad-sensitivity-hint" class="hint">
+                Automatically adapts to your mic volume and background noise.
               </p>
 
               <div class="selftest-meter-box">
@@ -908,10 +918,10 @@
               </div>
               <p id="selftest-error" class="banner banner-error hidden"></p>
 
-              <div class="control-group">
+              <div id="vad-threshold-group" class="control-group">
                 <div class="control-label-row">
                   <label for="vad-threshold-slider">Activation Threshold</label>
-                  <span id="vad-threshold-value" class="mono-value">0.025</span>
+                  <span id="vad-threshold-value" class="mono-value">Auto</span>
                 </div>
                 <input
                   id="vad-threshold-slider"

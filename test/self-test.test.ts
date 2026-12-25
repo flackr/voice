@@ -39,5 +39,41 @@ describe('VadGateEvaluator & computeRms', () => {
     evaluator.setConfig({ threshold: 0.015 });
     res = evaluator.evaluate(0.02, 450);
     expect(res.gateOpen).toBe(true);
+    expect(res.effectiveThreshold).toBe(0.015);
+  });
+
+  test('adapts threshold automatically in auto mode for quiet mics, steady noise, and clicks', () => {
+    const evaluator = new VadGateEvaluator({ mode: 'auto', holdMs: 300 });
+    let t = 0;
+    const step = (rms: number, dt = 50) => {
+      t += dt;
+      return evaluator.evaluate(rms, t);
+    };
+
+    // Quiet room (~0.0008): stays closed and lowers effectiveThreshold below 0.0055.
+    for (let i = 0; i < 10; i++) {
+      expect(step(0.0008).gateOpen).toBe(false);
+    }
+    expect(evaluator.effectiveThreshold).toBeLessThan(0.0055);
+
+    // Single-frame moderate click is rejected by onset guard.
+    expect(step(0.006).gateOpen).toBe(false);
+    expect(step(0.0008).gateOpen).toBe(false);
+
+    // Sustained quiet speech opens cleanly and reports live effectiveThreshold.
+    step(0.006);
+    const opened = step(0.006);
+    expect(opened.gateOpen).toBe(true);
+    expect(opened.effectiveThreshold).toBeLessThan(0.006);
+
+    // Hold time keeps gate open then closes.
+    for (let i = 0; i < 5; i++) expect(step(0.0008).gateOpen).toBe(true);
+    expect(step(0.0008).gateOpen).toBe(false);
+
+    // Steady fan turns on mid-call (0.020) -> self-heals and closes.
+    expect(step(0.02).gateOpen).toBe(true);
+    for (let i = 0; i < 140; i++) step(0.02);
+    expect(evaluator.evaluate(0.02, (t += 50)).gateOpen).toBe(false);
+    expect(evaluator.effectiveThreshold).toBeGreaterThan(0.04);
   });
 });

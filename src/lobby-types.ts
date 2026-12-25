@@ -10,6 +10,7 @@ export type AuthScope =
 export type RoomVisibility = 'public' | 'friends' | 'private';
 export type PersistenceMode = 'p2p_only' | 'persisted';
 export type VoiceTransmissionMode = 'open' | 'push-to-talk' | 'voice-activity';
+export type VadMode = 'auto' | 'manual';
 export type VoiceConnectionState =
   | 'idle'
   | 'new'
@@ -99,6 +100,7 @@ export interface VoiceConnectOptions {
   receiveOnly?: boolean;
   stream?: MediaStream;
   audioConstraints?: boolean | MediaTrackConstraints;
+  vadMode?: VadMode;
   vadThreshold?: number;
   vadHoldMs?: number;
   masterVolume?: number;
@@ -120,14 +122,21 @@ export interface VoiceChatLike {
   readonly inputLevel: number;
   readonly masterVolume: number;
   readonly outputDeviceId?: string;
+  readonly vadMode?: VadMode;
   readonly vadThreshold: number;
+  readonly effectiveVadThreshold?: number;
+  readonly vadNoiseFloor?: number;
   readonly vadHoldMs: number;
   connect(options?: VoiceConnectOptions): Promise<void>;
   disconnect(): void;
   setMuted(muted: boolean): void;
   setMode(mode: VoiceTransmissionMode): void;
   setPushToTalkActive(active: boolean): void;
-  setVadConfig(config: { threshold?: number; holdMs?: number }): void;
+  setVadConfig(config: {
+    mode?: VadMode;
+    threshold?: number;
+    holdMs?: number;
+  }): void;
   sampleVoiceActivity?(): number;
   setMasterVolume(volume: number): void;
   setOutputDevice?(deviceId: string): Promise<boolean>;
@@ -137,7 +146,11 @@ export interface VoiceChatLike {
   on(event: 'statechange', listener: () => void): () => void;
   on(
     event: 'level',
-    listener: (level: number, speaking: boolean) => void
+    listener: (
+      level: number,
+      speaking: boolean,
+      effectiveThreshold?: number
+    ) => void
   ): () => void;
   on(
     event: 'participants',
