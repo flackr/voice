@@ -1,12 +1,12 @@
-const CACHE_VERSION = 17;
+const CACHE_VERSION = 18;
 const CACHE_NAME = `lobby-voice-v${CACHE_VERSION}`;
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './css/style.css',
-  './app.min.js',
+  './css/style.css?v=18',
+  './app.min.js?v=18',
   './icons/icon.svg',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -51,9 +51,8 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Never intercept cross-origin API/SDK requests or OAuth/room query callbacks.
+  // Never intercept cross-origin API/SDK requests.
   if (url.origin !== self.location.origin) return;
-  if (url.search && req.mode !== 'navigate') return;
 
   // Serve the cached app shell atomically for navigations so index.html always
   // matches the cached app.min.js and style.css until the user activates a new
@@ -77,8 +76,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Serve static app shell assets from this version's cache so assets stay
-  // consistent until the user activates a newly installed service worker.
+  // Serve precached app shell assets (including versioned ?v= URLs) from this
+  // version's cache so assets stay consistent; bypass caching for arbitrary
+  // uncached query-string URLs.
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
       cache.match(req).then((cached) => {
@@ -86,7 +86,7 @@ self.addEventListener('fetch', (event) => {
           return cached;
         }
         return fetch(req).then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
+          if (res && res.status === 200 && res.type === 'basic' && !url.search) {
             cache.put(req, res.clone());
           }
           return res;

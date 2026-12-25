@@ -177,6 +177,7 @@ class VoiceApp {
       window.history.replaceState({}, '', canonical.toString());
     }
 
+    this.#registerServiceWorker();
     this.#applyTheme(this.#settings.get().theme);
     this.#bindViewportSync();
     this.#bindEvents();
@@ -184,7 +185,6 @@ class VoiceApp {
     this.#syncLayoutMenuUi();
     this.#syncVisibilityButtons();
     this.#updateAuthInviteBanner();
-    this.#registerServiceWorker();
     void this.#refreshDevices();
 
     this.#setAuthLoading(true, 'Checking session…');
