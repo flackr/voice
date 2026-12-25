@@ -171,10 +171,14 @@ export interface PeerMeshLike {
     ) => void
   ): () => void;
   onPeerReady(listener: (entry: PeerDirectoryEntry) => void): () => void;
+  onPeerUpgraded?(listener: (entry: PeerDirectoryEntry) => void): () => void;
   onPeerLeft(listener: (clientId: string) => void): () => void;
   getPeerEntry(clientId: string): PeerDirectoryEntry | undefined;
   getAllPeerEntries(): PeerDirectoryEntry[];
   getReadyPeerIds(): string[];
+  getRelayedPeerIds?(): string[];
+  isPeerRelayed?(clientId: string): boolean;
+  isPeerUsingTurn?(clientId: string): boolean;
   sendTo(
     targetClientId: string,
     channel: MeshChannelName,
