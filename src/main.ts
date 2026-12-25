@@ -749,8 +749,7 @@ class VoiceApp {
   async #createAndJoinRoom(): Promise<void> {
     if (!this.#client) return;
     const input = el<HTMLInputElement>('room-name-input');
-    const name = input.value.trim();
-    if (!name) return;
+    const name = input.value.trim() || 'Room';
 
     const btn = el<HTMLButtonElement>('btn-create-room');
     btn.disabled = true;
